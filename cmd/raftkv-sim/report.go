@@ -43,7 +43,13 @@ func runMany(o options, prof sim.ChaosProfile, src bench.Source, lo, hi uint64, 
 		}
 		fmt.Fprintln(stdout, "results:", o.out)
 	}
+	if n := rep.Counts[sim.CategoryLinUnknown]; n > 0 {
+		// Decision D5: a Porcupine timeout fails the run, with its own
+		// message so that it is not mistaken for a violation.
+		fmt.Fprintf(stdout, "FAIL: %d runs were LINEARIZABILITY_UNKNOWN (Porcupine timed out); an unknown result is never a pass\n", n)
+	}
 	if rep.Counts[sim.CategoryPass] != len(results) {
+		fmt.Fprintf(stdout, "FAIL: %d of %d runs did not pass\n", len(results)-rep.Counts[sim.CategoryPass], len(results))
 		return 1
 	}
 	return 0

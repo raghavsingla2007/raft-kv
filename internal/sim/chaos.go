@@ -393,10 +393,13 @@ func RunChaos(o RunOptions) (res RunResult, err error) {
 	switch {
 	case lr.Outcome == lincheck.OutcomeViolation:
 		res.Category = CategoryLinearizability
+		res.Error = fmt.Sprintf("Porcupine: the history of %d operations on %d keys is not linearizable (largest key history %d)", lr.Ops, lr.Keys, lr.MaxOpsPerKey)
 	case !settled:
 		res.Category, res.Detail = CategoryLiveness, detail
+		res.Error = "LIVENESS_FAILURE: " + detail
 	case lr.Outcome == lincheck.OutcomeUnknown:
 		res.Category = CategoryLinUnknown
+		res.Error = fmt.Sprintf("Porcupine timed out after %v on %d operations (largest key history %d); an unknown is never a pass", timeout, lr.Ops, lr.MaxOpsPerKey)
 	default:
 		res.Category = CategoryPass
 	}

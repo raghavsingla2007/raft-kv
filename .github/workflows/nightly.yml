@@ -1,0 +1,150 @@
+# Nightly chaos (docs/PLAN.md §7.8, §10): 1,000 seeds of the chaos profile
+# and 1,000 of dup-heavy over four shards, the cross-process determinism
+# check, and the full harness self-test. Any non-PASS result, including
+# LINEARIZABILITY_UNKNOWN (decision D5), fails the job. Failing seeds'
+# traces, Porcupine HTML and repro lines are uploaded as artifacts.
+name: nightly
+
+on:
+  schedule:
+    - cron: "30 20 * * *" # 02:00 IST
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: "Seeds per profile, split over 4 shards"
+        required: true
+        default: "1000"
+      profile:
+        description: "Chaos profile of the sharded run (dup-heavy also runs unless this is dup-heavy)"
+        required: true
+        default: "chaos"
+        type: choice
+        options: [chaos, dup-heavy, smoke]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+defaults:
+  run:
+    # Explicit bash runs with -eo pipefail, so a failing command in a pipe
+    # fails the step.
+    shell: bash
+
+env:
+  SEEDS: ${{ inputs.seeds || '1000' }}
+  PROFILE: ${{ inputs.profile || 'chaos' }}
+
+jobs:
+  chaos:
+    name: chaos shard ${{ matrix.shard }}/4
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build raftkv-sim
+        run: go build -o bin/raftkv-sim ./cmd/raftkv-sim
+
+      - name: Seed range of this shard
+        run: |
+          case "$SEEDS" in ''|*[!0-9]*) echo "seeds must be a positive integer, got '$SEEDS'"; exit 1;; esac
+          per=$(( (SEEDS + 3) / 4 ))
+          lo=$(( (${{ matrix.shard }} - 1) * per + 1 ))
+          hi=$(( ${{ matrix.shard }} * per ))
+          if [ "$hi" -gt "$SEEDS" ]; then hi=$SEEDS; fi
+          has=false
+          if [ "$lo" -le "$hi" ]; then has=true; fi
+          { echo "LO=$lo"; echo "HI=$hi"; echo "HAS_SEEDS=$has"; } >> "$GITHUB_ENV"
+          echo "shard ${{ matrix.shard }}: seeds $lo-$hi (any: $has)"
+
+      - name: Chaos (${{ env.PROFILE }})
+        if: env.HAS_SEEDS == 'true'
+        run: |
+          bin/raftkv-sim -seeds "$LO-$HI" -profile "$PROFILE" \
+            -out "results/chaos-$PROFILE-shard${{ matrix.shard }}.json" -failures chaos-failures \
+            | tee "chaos-$PROFILE.log"
+          { echo "### $PROFILE, seeds $LO-$HI"; echo '```'; sed -n '/^profile /,$p' "chaos-$PROFILE.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Chaos (dup-heavy)
+        if: always() && env.PROFILE != 'dup-heavy' && env.HAS_SEEDS == 'true'
+        run: |
+          bin/raftkv-sim -seeds "$LO-$HI" -profile dup-heavy \
+            -out "results/chaos-dup-heavy-shard${{ matrix.shard }}.json" -failures chaos-failures \
+            | tee chaos-dup-heavy.log
+          { echo "### dup-heavy, seeds $LO-$HI"; echo '```'; sed -n '/^profile /,$p' chaos-dup-heavy.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: chaos-results-shard${{ matrix.shard }}
+          path: results/
+          if-no-files-found: ignore
+
+      - name: Upload failing seeds (traces, Porcupine HTML, repro lines)
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: chaos-failures-shard${{ matrix.shard }}
+          path: chaos-failures/
+          if-no-files-found: ignore
+
+  determinism:
+    name: cross-process determinism
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build raftkv-sim
+        run: go build -o bin/raftkv-sim ./cmd/raftkv-sim
+
+      # Each seed runs twice, in two separate processes; the trace hashes
+      # must match (docs/PLAN.md §7.2).
+      - name: Same seed, two processes, same trace hash
+        run: |
+          scripts/determinism.sh bin/raftkv-sim chaos 1 20
+          scripts/determinism.sh bin/raftkv-sim dup-heavy 1 20
+
+  selftest:
+    name: harness self-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      # Every raftbugs knob against the generic profiles over 50 seeds,
+      # with the same seeds without a knob as the control (docs/PLAN.md
+      # §7.6).
+      - name: make harness-selftest
+        run: |
+          make harness-selftest | tee selftest.log
+          { echo '### harness self-test'; echo '```'; sed -n '/^harness self-test:/,$p' selftest.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload self-test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: harness-selftest
+          path: bench/results/
+          if-no-files-found: ignore

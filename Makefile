@@ -5,7 +5,7 @@ SEEDS ?= 1000
 PROFILE ?= chaos
 DATE ?= $(shell date +%Y-%m-%d)
 
-.PHONY: check test lint purity chaos-smoke chaos harness-selftest test-count
+.PHONY: check test lint purity chaos-smoke chaos harness-selftest test-count verify-results
 
 ## check: run the full check suite (see CLAUDE.md)
 check:
@@ -40,3 +40,12 @@ harness-selftest:
 ## test-count: count top-level tests and subtests (from go test -json)
 test-count:
 	$(GO) test -count=1 -json ./... | $(GO) run ./scripts/testcount
+
+## verify-results: find the commit(s) whose tree (bench/results/ left out)
+## equals a results file's source_tree, e.g.
+## `make verify-results FILE=bench/results/2026-12-08-chaos-chaos.json`;
+## fails if none exists (CLAUDE.md honesty rules)
+verify-results:
+	@test -n "$(FILE)" || { echo "usage: make verify-results FILE=bench/results/<file>.json"; exit 2; }
+	$(GO) run ./scripts/verify-results $(FILE)
+

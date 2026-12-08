@@ -68,7 +68,8 @@ Requirements:
 ## Honesty rules for numbers
 
 - Never invent, estimate or round up a number in the README, resume bullets or summaries. Every claimed number comes from a reproducible command listed in PLAN.md §15.
-- Results files record hardware (CPU, cores, RAM, OS), Go version, git commit plus dirty flag, full configuration (including fsync on/off) and the date.
+- Results files record hardware (CPU, cores, RAM, OS), Go version, the source tree hash (`source_tree`: the git tree of the working tree with `bench/results/` left out; the verifiable reference), git commit plus dirty flag (extra information), full configuration (including fsync on/off) and the date.
+- Every number in the README or on the resume must come from a results file that passes `make verify-results FILE=<file>`, i.e. whose `source_tree` equals the tree of a commit (with `bench/results/` left out).
 - When a measurement is weak (localhost, small N, a single laptop, fsync off), say so next to the number.
 - Plan-time runtime figures are labelled as estimates until replaced by measurements.
 - A Porcupine timeout is UNKNOWN, never a pass. Chaos results are reported per category.

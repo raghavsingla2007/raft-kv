@@ -1,7 +1,9 @@
 // Package bench holds helpers shared by the benchmark and chaos tools: host
 // and source metadata for results files (docs/PLAN.md §8, §15). Every
-// results file records the hardware, the OS, the Go version and the git
-// commit with a dirty flag, so a number can be traced to what produced it.
+// results file records the hardware, the OS, the Go version, the source
+// tree hash (the verifiable reference: `make verify-results` finds the
+// commits with that tree) and, as extra information, the commit with a
+// dirty flag, so a number can be traced to what produced it.
 package bench
 
 import (
@@ -25,6 +27,11 @@ type Host struct {
 
 // Source identifies the code a result was produced from.
 type Source struct {
+	// SourceTree is the git tree hash of the working tree with ResultsDir
+	// left out (SourceTree), or "" outside a git checkout. Unlike the
+	// commit it also pins uncommitted changes: the commit that adds the
+	// results file has this tree once ResultsDir is left out.
+	SourceTree string `json:"source_tree"`
 	// Commit is the full hash of HEAD, or "unknown" outside a git
 	// checkout.
 	Commit string `json:"git_commit"`
@@ -76,14 +83,15 @@ func HostInfo() Host {
 	return h
 }
 
-// SourceInfo reads the commit and dirty flag of the git checkout in the
-// current directory.
+// SourceInfo reads the source tree hash, the commit and the dirty flag of
+// the git checkout in the current directory.
 func SourceInfo() Source {
 	c := run("git", "rev-parse", "HEAD")
 	if c == "" {
 		return Source{Commit: "unknown"}
 	}
-	return Source{Commit: c, Dirty: run("git", "status", "--porcelain") != ""}
+	tree, _ := SourceTree(".")
+	return Source{SourceTree: tree, Commit: c, Dirty: run("git", "status", "--porcelain") != ""}
 }
 
 // run runs a command and returns its trimmed output, or "" on error.

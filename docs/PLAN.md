@@ -229,7 +229,7 @@ type Node struct { /* unexported */ }
 func NewNode(cfg Config, s RestoredState) (*Node, error) // from Storage.Load()
 func (n *Node) Tick()                                   // advance logical clock by 1
 func (n *Node) Step(m Message) error                    // deliver a message from a peer
-func (n *Node) Propose(cmd []byte) (index, term uint64, err error) // ErrNotLeader{LeaderHint}
+func (n *Node) Propose(cmd []byte) (index, term uint64, err error) // *NotLeaderError{LeaderHint}
 func (n *Node) ReadIndex(reqID uint64) error            // optional optimization (chunk 6, task 6.6)
 func (n *Node) Compact(index uint64, snapData []byte) error // driver took a snapshot at index
 func (n *Node) HasReady() bool
@@ -244,8 +244,10 @@ type Ready struct {
     Snapshot         *Snapshot   // received via InstallSnapshot, to persist then restore
     Messages         []Message   // send ONLY after the above are durable
     CommittedEntries []Entry     // apply in index order, after persistence
-    ReadStates       []ReadState // ReadIndex results (optional, task 6.6)
+    ReadStates       []ReadState // ReadIndex results (optional, task 6.6; the field is added with it)
 }
+
+func (rd Ready) MustPersist() bool // HardState, TruncateFrom, Entries or Snapshot present
 ```
 
 Driver contract, the same ordering in all three drivers:

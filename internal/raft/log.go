@@ -1,0 +1,145 @@
+package raft
+
+import "fmt"
+
+// raftLog is the in-memory log: entries after the snapshot, plus bookkeeping
+// for what has been made durable by the driver.
+//
+// Invariant: entries[i].Index == snapIndex+1+i, and terms never decrease.
+type raftLog struct {
+	snapIndex uint64 // lastIncludedIndex (0 until snapshots land, chunk 7)
+	snapTerm  uint64 // lastIncludedTerm
+	entries   []Entry
+
+	// handedTo is the last index handed to the driver for persistence (in a
+	// Ready, durable or still pending). Entries after it go into the next
+	// Ready.
+	handedTo uint64
+	// stableTo is the last index the driver has confirmed durable (through
+	// Advance) and that the log still holds with the same term.
+	stableTo uint64
+	// pendingTruncate, if non-zero, is the smallest index from which the
+	// driver's log must be truncated; it goes into the next Ready.
+	pendingTruncate uint64
+}
+
+// newRaftLog restores a log from durable state.
+func newRaftLog(snap *Snapshot, ents []Entry) (*raftLog, error) {
+	l := &raftLog{}
+	if snap != nil {
+		l.snapIndex, l.snapTerm = snap.Index, snap.Term
+	}
+	prevTerm := l.snapTerm
+	for i, e := range ents {
+		if want := l.snapIndex + 1 + uint64(i); e.Index != want {
+			return nil, fmt.Errorf("raft: restored entry %d has index %d, want %d", i, e.Index, want)
+		}
+		if e.Term < prevTerm {
+			return nil, fmt.Errorf("raft: restored entry %d has term %d below previous term %d", e.Index, e.Term, prevTerm)
+		}
+		prevTerm = e.Term
+	}
+	l.entries = append([]Entry(nil), ents...)
+	l.handedTo = l.lastIndex()
+	l.stableTo = l.lastIndex()
+	return l, nil
+}
+
+// firstIndex is the index of the first entry held (snapIndex+1).
+func (l *raftLog) firstIndex() uint64 { return l.snapIndex + 1 }
+
+// lastIndex is the index of the last entry, or snapIndex if there are none.
+func (l *raftLog) lastIndex() uint64 { return l.snapIndex + uint64(len(l.entries)) }
+
+// lastTerm is the term of the last entry, or snapTerm if there are none.
+func (l *raftLog) lastTerm() uint64 {
+	if len(l.entries) == 0 {
+		return l.snapTerm
+	}
+	return l.entries[len(l.entries)-1].Term
+}
+
+// term returns the term of the entry at index i. ok is false if i is beyond
+// the log or inside the compacted prefix (other than snapIndex itself).
+func (l *raftLog) term(i uint64) (t uint64, ok bool) {
+	switch {
+	case i == l.snapIndex:
+		return l.snapTerm, true
+	case i < l.snapIndex || i > l.lastIndex():
+		return 0, false
+	default:
+		return l.entries[i-l.firstIndex()].Term, true
+	}
+}
+
+// slice returns the entries with indices in [lo, hi). The result aliases the
+// log; callers must not modify it.
+func (l *raftLog) slice(lo, hi uint64) []Entry {
+	if lo < l.firstIndex() || hi > l.lastIndex()+1 || lo > hi {
+		panic(fmt.Sprintf("raft: invariant violated: slice [%d,%d) outside log [%d,%d]", lo, hi, l.firstIndex(), l.lastIndex()))
+	}
+	return l.entries[lo-l.firstIndex() : hi-l.firstIndex()]
+}
+
+// append adds entries that directly follow the last entry.
+func (l *raftLog) append(ents ...Entry) {
+	for _, e := range ents {
+		if e.Index != l.lastIndex()+1 {
+			panic(fmt.Sprintf("raft: invariant violated: append index %d after last index %d", e.Index, l.lastIndex()))
+		}
+		if e.Term < l.lastTerm() {
+			panic(fmt.Sprintf("raft: invariant violated: append term %d below last term %d", e.Term, l.lastTerm()))
+		}
+		l.entries = append(l.entries, e)
+	}
+}
+
+// truncateFrom deletes the entries with index >= i. If any of them were
+// already handed to the driver, the driver's log must be truncated too.
+func (l *raftLog) truncateFrom(i uint64) {
+	if i <= l.snapIndex || i > l.lastIndex() {
+		panic(fmt.Sprintf("raft: invariant violated: truncate from %d outside log [%d,%d]", i, l.firstIndex(), l.lastIndex()))
+	}
+	l.entries = l.entries[:i-l.firstIndex()]
+	if i <= l.handedTo {
+		l.handedTo = i - 1
+		if l.pendingTruncate == 0 || i < l.pendingTruncate {
+			l.pendingTruncate = i
+		}
+	}
+	l.stableTo = min(l.stableTo, i-1)
+}
+
+// unstableEntries returns the entries not yet handed to the driver.
+func (l *raftLog) unstableEntries() []Entry {
+	if l.handedTo >= l.lastIndex() {
+		return nil
+	}
+	return l.slice(l.handedTo+1, l.lastIndex()+1)
+}
+
+// takeUnstable returns a copy of the entries not yet handed to the driver and
+// marks them as handed over.
+func (l *raftLog) takeUnstable() []Entry {
+	ents := append([]Entry(nil), l.unstableEntries()...)
+	l.handedTo = l.lastIndex()
+	return ents
+}
+
+// stableAfter marks persisted entries as durable. Only a contiguous prefix
+// that still matches the log (same index and term) counts: entries that were
+// truncated while the Ready was outstanding do not.
+func (l *raftLog) stableAfter(persisted []Entry) {
+	for _, e := range persisted {
+		if e.Index <= l.stableTo {
+			continue
+		}
+		if e.Index != l.stableTo+1 {
+			return
+		}
+		if t, ok := l.term(e.Index); !ok || t != e.Term {
+			return
+		}
+		l.stableTo = e.Index
+	}
+}

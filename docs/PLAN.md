@@ -1,6 +1,6 @@
 # raft-kv: Project Plan
 
-Status: **Chunk 1 (plan refined after review; scaffolding, simulator skeleton, leader election)**. This file is the source of truth for design and scope.
+Status: **Chunk 2 (log replication, commit, persistence ordering, Fig. 3 invariants, crash/restart in the simulator)**. This file is the source of truth for design and scope.
 Any implementation change that deviates from it must update this file in the same task.
 
 References used throughout:
@@ -432,6 +432,8 @@ Layers: **unit → deterministic sim scenarios → chaos → linearizability →
 - **Simulated disk:** each node's `Save` schedules a **sync-complete event** after a latency drawn from the profile (e.g. uniform 0.1–5 ms, with a small probability of a 20–50 ms spike). Only that event releases the Ready's messages, applies its committed entries and calls `Advance` (§4.2). Crashes can therefore land between `Save` and sync completion.
 - **One seeded RNG:** `math/rand/v2` with a `PCG` source seeded from `-seed`. Per-node `Rand` instances get their seeds from the master RNG in node-ID order at construction.
 - **Determinism scope:** a run is reproducible for the **same commit and the same Go version**. PCG's algorithm is specified, but the `math/rand/v2` methods built on it (`IntN`, `Float64`, shuffles) may change between Go releases, so the repro line includes the Go version (§7.3).
+- **Crash and restart:** `Sim.Crash(id, mode)` drops the node's volatile state, its outstanding Ready (whose messages were never sent) and its state machine, and resolves pending writes with `MemStorage.Crash`; `Sim.Restart(id)` runs the across-restart checks (`OnRestart`: durable term ≥ every term the node sent; the durable log still satisfies Log Matching) and starts a fresh `raft.Node` from `Storage.Load()`.
+- **Stand-in state machine (until the KV store, chunk 3):** each node folds every applied entry `(index, term, type, data)` into a running FNV-1a hash chain, so replica convergence compares `(lastApplied, hash)` across nodes.
 - **Sim clients:** the pure client state machine `internal/client/clientsm` (§5.5) driven from the event loop: its `Send` actions become SimNet messages and its `SetTimer` actions become events. The real client runs the same state machine with goroutines and timers.
 - **Trace:** every processed event appends `(time, node, kind, from, to, term, index)` to a SHA-256 hasher, and optionally to a text trace with `-trace`.
 
@@ -471,7 +473,7 @@ A run has three phases. During **chaos** (e.g. 30 s virtual) clients run continu
 `go run ./cmd/raftkv-sim -seed 8231 -profile chaos -duration 30s   # commit a1b2c3d, go1.27.4, result=SAFETY_VIOLATION(LeaderCompleteness) at t=12.345s`
 Profiles are named, versioned config structs in code, so the seed plus the profile name fully determine a run for a given commit and Go version (§7.2).
 
-**Regression seeds:** each fixed bug adds `testdata/seeds/<bug-name>.txt` (seed + profile) and a named test `TestRegression_<BugName>` that replays it.
+**Regression seeds:** each fixed bug adds `testdata/seeds/<bug-name>.txt` (seed + profile) and a named test `TestRegression_<BugName>` that replays it. File format: `key=value` lines `seed=<n>` and `profile=<name>`; lines starting with `#` are comments describing the bug.
 
 ### 7.4 Linearizability (Porcupine)
 
@@ -757,6 +759,7 @@ Every task lists its commit message, acceptance criteria and checks. "check" = `
 - **2.4** `feat(raft): enforce persistence ordering through Ready`. Accept: the sim driver releases messages only at sync completion and a contract test asserts no message leaves while its Ready is pending (P20); P1/P2 unit tests. Checks: check.
 - **2.5** `test(sim): check Figure 3 safety invariants after every step`. Accept: the remaining §7.5 invariants implemented (Election Safety, vote uniqueness and term monotonicity landed in 1.7), with a unit test per invariant using a hand-built violating state. Checks: check.
 - **2.6** `feat(sim): add crash and restart with durable state`. Accept: the sim calls the term-monotonicity restart check (`OnRestart`); crash/restart scenarios, including crashes between `Save` and sync completion in both crash modes, pass all invariants over 200 seeds; stale-reply tests (P7). Checks: check.
+  - *As built:* `TestCrashRestart_Scenarios` runs 200 seeds × (calm, lossy). A test driver proposes a raw command to the current leader every 10 ms from 0.5 s to 6 s; from 1 s to 6 s a nemesis acts every 150–400 ms: it picks the leader (half the time) or a random live node, a random crash mode, and crashes it either at once or at the first moment it has a sync in progress (polling every 0.5 ms, at most 100 ms); the node restarts after 20–500 ms; at most two nodes are down at once. Then every node is restarted and the run must settle within 20 s: a leader has committed its whole log and every node applied it (otherwise `LIVENESS_FAILURE`), replicas converge, and every accepted proposal is either applied at the `(index, term)` its leader returned or reported lost with a later-term leader in place. A lost proposal's index may end up holding an entry of an *older* term (a later leader can commit an uncommitted earlier-term entry with its no-op); `TestCommit_DeposedLeadersProposalMayBeReplacedByAnOlderTermEntry` scripts it, and seed `lost-proposal-older-term` replays the run where it first appeared. `TestDeterminism` covers this scenario too (20 seeds × 2 profiles).
 
 ### Chunk 3: KV, sessions, client state machine, sim clients, Porcupine (≈3.5 h)
 - **3.1** `feat(kv): add state machine with Get/Put/Delete and session dedup`. Accept: deterministic codec; dedup tests (`Seq == LastSeq` → cached result; `Seq < LastSeq` → `ErrStale`, not executed, P21). Checks: check.

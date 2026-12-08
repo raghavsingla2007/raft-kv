@@ -352,3 +352,73 @@ func TestCommit_IsolatedOldLeaderProposalsAreOverwritten(t *testing.T) {
 		}
 	}
 }
+
+// TestCommit_DeposedLeadersProposalMayBeReplacedByAnOlderTermEntry scripts
+// the legal history that the crash/restart scenarios first met at seed 239
+// (testdata/seeds/lost-proposal-older-term.txt): a proposal accepted by the
+// leader of term 2 is lost, and its index ends up holding an entry of the
+// older term 1, which a later leader held uncommitted and then committed
+// with its no-op. Only committed entries are permanent (§5.4); a lost
+// proposal may be replaced by an entry of any term.
+func TestCommit_DeposedLeadersProposalMayBeReplacedByAnOlderTermEntry(t *testing.T) {
+	nw := newNetwork(t, 5)
+	s := nw.nodes
+
+	// Node 5 leads term 1 and appends (2, t1) and (3, t1), which never
+	// leave it.
+	tickUntilCampaign(t, s[5])
+	nw.settle()
+	nw.isolate(5)
+	for i := range 2 {
+		if _, _, err := s[5].Propose([]byte{byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nw.settle()
+
+	// Node 1 wins term 2 with votes from 2, 3 and 4, then appends its no-op
+	// (2, t2) and the proposal P = (3, t2). None of it reaches anyone before
+	// node 1 crashes.
+	nw.filter = func(m Message) (Message, bool) { return m, !(m.From == 1 && m.Type == MsgApp) }
+	tickUntilCampaign(t, s[1])
+	nw.settle()
+	pIndex, pTerm, err := s[1].Propose([]byte("P"))
+	if err != nil || pIndex != 3 || pTerm != 2 {
+		t.Fatalf("Propose(P) = (%d, %d, %v), want (3, 2, nil)", pIndex, pTerm, err)
+	}
+	nw.settle()
+	nw.isolate(1)
+	nw.filter = nil
+
+	// Node 5 comes back, is deposed by term 2, and wins term 3: its last
+	// entry (3, t1) is more up-to-date than the voters' (1, t1).
+	for _, id := range []ID{2, 3, 4} {
+		delete(nw.cut, [2]ID{5, id})
+		delete(nw.cut, [2]ID{id, 5})
+	}
+	s[5].Tick()
+	nw.settle()
+	tickUntilCampaign(t, s[5])
+	nw.settle()
+	if s[5].role != RoleLeader || s[5].term != 3 {
+		t.Fatalf("node 5: role %v term %d, want leader of term 3", s[5].role, s[5].term)
+	}
+
+	nw.heal()
+	for range 2 {
+		s[5].Tick()
+		nw.settle()
+	}
+	want := [][2]uint64{{1, 1}, {2, 1}, {3, 1}, {4, 3}}
+	for _, id := range nw.ids {
+		if got := pairsOf(s[id].log.entries); !slices.Equal(got, want) {
+			t.Fatalf("node %d log %v, want %v", id, got, want)
+		}
+		if got := pairsOf(nw.applied[id]); !slices.Equal(got, want) {
+			t.Fatalf("node %d applied %v, want %v (P must never be applied)", id, got, want)
+		}
+	}
+	if term, _ := s[1].log.term(pIndex); term >= pTerm {
+		t.Fatalf("index %d holds term %d, want an entry older than P's term %d", pIndex, term, pTerm)
+	}
+}

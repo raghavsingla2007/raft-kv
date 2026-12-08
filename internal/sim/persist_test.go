@@ -89,36 +89,14 @@ func TestSim_UnsafeReleaseAtSaveIsCaught(t *testing.T) {
 	}
 }
 
-// crashNode simulates a power loss at node position i: its volatile state
-// and outstanding Ready are gone, and MemStorage resolves pending writes
-// according to mode.
-func crashNode(s *Sim, i int, mode storage.CrashMode) storage.CrashReport {
-	nd := s.nodes[i]
-	rep := nd.st.Crash(mode, s.rng)
-	nd.alive = false
-	nd.pending = nil
-	nd.incarnation++
-	return rep
-}
-
-// restartNode restarts node position i from its durable state. It reports
-// whether the node was down.
-func restartNode(t *testing.T, s *Sim, i int) bool {
+// restartNode restarts node id if it is down and reports whether it was.
+func restartNode(t *testing.T, s *Sim, id raft.ID) bool {
 	t.Helper()
-	nd := s.nodes[i]
-	if nd.alive {
+	if s.Alive(id) {
 		return false
 	}
-	rs, err := nd.st.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.inv.OnRestart(s.Now(), nd.id, rs); err != nil {
-		s.fail(err)
-		return true
-	}
-	if err := s.start(i); err != nil {
-		t.Fatal(err)
+	if err := s.Restart(id); err != nil {
+		t.Fatalf("%s: restart %d: %v", s.ReproArgs(), id, err)
 	}
 	return true
 }
@@ -208,7 +186,10 @@ func runCrashBetweenSaveAndSync(t *testing.T, seed uint64, mode storage.CrashMod
 			s.Schedule(s.Now()+500, "poll", func() { tryCrash(i, until) })
 			return
 		}
-		rep := crashNode(s, i, mode)
+		rep, err := s.Crash(nd.id, mode)
+		if err != nil {
+			t.Fatal(err)
+		}
 		crashes++
 		if rep.Pending > 0 {
 			inWindow++
@@ -224,7 +205,7 @@ func runCrashBetweenSaveAndSync(t *testing.T, seed uint64, mode storage.CrashMod
 				repro, nd.id, want, rs.HardState.Term, len(rs.Entries), rep)
 		}
 		s.Schedule(s.Now()+uniform(s.rng, 50_000, 200_000), "restart", func() {
-			if restartNode(t, s, i) {
+			if restartNode(t, s, nd.id) {
 				down[nd.id] = false
 				nDown--
 				appliedNow[nd.id] = nil
@@ -248,8 +229,8 @@ func runCrashBetweenSaveAndSync(t *testing.T, seed uint64, mode storage.CrashMod
 	if err := s.RunUntil(8 * second); err != nil {
 		t.Fatalf("%s: %v", repro, err)
 	}
-	for i, id := range s.IDs() {
-		if restartNode(t, s, i) {
+	for _, id := range s.IDs() {
+		if restartNode(t, s, id) {
 			down[id] = false
 			appliedNow[id] = nil
 		}

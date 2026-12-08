@@ -1,0 +1,7 @@
+# Crash/restart scenario (internal/sim TestCrashRestart_Scenarios, task 2.6).
+# A proposal accepted by the leader of term 9 at index 95 is lost, and index 95
+# ends up holding an uncommitted term-6 entry that the leader of term 10 held
+# and committed with its no-op. Legal Raft; it exposed a wrong oracle in the
+# scenario test. Replayed by TestRegression_LostProposalReplacedByOlderTermEntry.
+seed=239
+profile=lossy

@@ -451,3 +451,79 @@ func TestFastBackup_RoundTripsScaleWithConflictingTerms(t *testing.T) {
 		})
 	}
 }
+
+// TestStaleReplies covers pitfall P7: duplicated, reordered and stale
+// MsgAppResps never move matchIndex backwards or past what the follower
+// acknowledged, never pull nextIndex below matchIndex+1, and replies from an
+// earlier term (or an earlier leadership) are ignored.
+func TestStaleReplies(t *testing.T) {
+	resp := func(term, match uint64, success bool) Message {
+		return Message{Type: MsgAppResp, From: 2, To: 1, Term: term, Success: success, MatchIndex: match}
+	}
+	// newLeader returns the leader of term 2 with entries 1..7 (no-op plus
+	// six proposals), nothing acknowledged yet. nextIndex starts at 1: it
+	// was set to lastIndex+1 before the no-op was appended.
+	newLeader := func(t *testing.T) *Node {
+		n := newTestNode(t, 1, 3)
+		forceLeader(n, 2)
+		for range 6 {
+			if _, _, err := n.Propose([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		takeMessages(n)
+		return n
+	}
+	tests := []struct {
+		name      string
+		replies   []Message
+		wantMatch uint64
+		wantNext  uint64
+	}{
+		{"duplicate success", []Message{resp(2, 5, true), resp(2, 5, true)}, 5, 6},
+		{"reordered successes keep the highest", []Message{resp(2, 5, true), resp(2, 3, true), resp(2, 4, true)}, 5, 6},
+		{"success from an earlier term is ignored", []Message{resp(1, 7, true)}, 0, 1},
+		{"reject from an earlier term is ignored", []Message{resp(1, 0, false)}, 0, 1},
+		{"stale reject after a success stays above match", []Message{resp(2, 5, true), {Type: MsgAppResp, From: 2, To: 1, Term: 2, ConflictIndex: 1}}, 5, 6},
+		{"duplicated stale rejects stay above match", []Message{resp(2, 4, true), resp(2, 0, false), resp(2, 0, false), resp(2, 0, false)}, 4, 5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n := newLeader(t)
+			for _, m := range tt.replies {
+				mustStep(t, n, m)
+				takeMessages(n)
+			}
+			if pr := n.prs[1]; pr.match != tt.wantMatch || pr.next != tt.wantNext {
+				t.Fatalf("progress match %d next %d, want %d and %d", pr.match, pr.next, tt.wantMatch, tt.wantNext)
+			}
+		})
+	}
+
+	t.Run("success beyond the leader's log is an error", func(t *testing.T) {
+		n := newLeader(t)
+		if err := n.Step(resp(2, 99, true)); err == nil {
+			t.Fatal("Step accepted an acknowledgement beyond the leader's last index")
+		}
+		if pr := n.prs[1]; pr.match != 0 {
+			t.Fatalf("match = %d after a bogus reply, want 0", pr.match)
+		}
+	})
+
+	t.Run("replies from an earlier leadership are ignored", func(t *testing.T) {
+		n := newLeader(t)
+		// Deposed in term 3, then elected again in term 4.
+		mustStep(t, n, Message{Type: MsgApp, From: 3, To: 1, Term: 3, PrevLogIndex: 99, PrevLogTerm: 3})
+		takeMessages(n)
+		tickUntilCampaign(t, n)
+		mustStep(t, n, Message{Type: MsgVoteResp, From: 3, To: 1, Term: 4, VoteGranted: true})
+		if n.role != RoleLeader || n.term != 4 {
+			t.Fatalf("setup: role %v term %d, want leader of term 4", n.role, n.term)
+		}
+		takeMessages(n)
+		mustStep(t, n, resp(2, 7, true)) // delayed from the term-2 leadership
+		if pr := n.prs[1]; pr.match != 0 {
+			t.Fatalf("match = %d after a term-2 reply in term 4, want 0", pr.match)
+		}
+	})
+}

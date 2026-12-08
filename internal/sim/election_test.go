@@ -154,37 +154,50 @@ func TestSim_MessagesLeaveOnlyAfterSyncCompletes(t *testing.T) {
 }
 
 // TestDeterminism: the same seed run twice gives the same trace hash, for
-// 20 seeds x 2 profiles (docs/PLAN.md §7.2). The run includes an
-// isolate-leader partition and a heal so the hash covers elections under
-// faults, not just ticks.
+// 20 seeds x 2 profiles (docs/PLAN.md §7.2), in two scenarios: elections
+// under an isolate-leader partition and a heal, and the crash/restart
+// scenario (replication with steady proposals, crashes in both modes,
+// restarts, settle). The trace hash covers every event, every node's
+// resulting state and its state-machine hash.
 func TestDeterminism(t *testing.T) {
-	run := func(t *testing.T, seed uint64, profile string) string {
-		s := newSim(t, seed, profile)
-		s.Schedule(1*second, "isolate-leader", func() {
-			if id, ok := s.Leader(); ok {
-				s.Isolate(id)
+	scenarios := []struct {
+		name string
+		run  func(t *testing.T, s *Sim)
+	}{
+		{"partition", func(t *testing.T, s *Sim) {
+			s.Schedule(1*second, "isolate-leader", func() {
+				if id, ok := s.Leader(); ok {
+					s.Isolate(id)
+				}
+			})
+			s.Schedule(2*second, "heal", s.Heal)
+			if err := s.RunUntil(3 * second); err != nil {
+				t.Fatalf("%s: %v", s.ReproArgs(), err)
 			}
-		})
-		s.Schedule(2*second, "heal", s.Heal)
-		if err := s.RunUntil(3 * second); err != nil {
-			t.Fatalf("%s: %v", s.ReproArgs(), err)
-		}
-		return s.TraceHash()
+		}},
+		{"crash-restart", func(t *testing.T, s *Sim) { runCrashRestart(t, s) }},
 	}
-	for _, profile := range []string{"calm", "lossy"} {
-		t.Run(profile, func(t *testing.T) {
-			seen := make(map[string]uint64)
-			for seed := uint64(1); seed <= 20; seed++ {
-				a, b := run(t, seed, profile), run(t, seed, profile)
-				if a != b {
-					t.Fatalf("seed %d profile %s: trace hashes differ: %s vs %s", seed, profile, a, b)
+	for _, sc := range scenarios {
+		for _, profile := range []string{"calm", "lossy"} {
+			t.Run(sc.name+"/"+profile, func(t *testing.T) {
+				seen := make(map[string]uint64)
+				for seed := uint64(1); seed <= 20; seed++ {
+					var hashes [2]string
+					for i := range hashes {
+						s := newSim(t, seed, profile)
+						sc.run(t, s)
+						hashes[i] = s.TraceHash()
+					}
+					if hashes[0] != hashes[1] {
+						t.Fatalf("seed %d profile %s: trace hashes differ: %s vs %s", seed, profile, hashes[0], hashes[1])
+					}
+					if prev, dup := seen[hashes[0]]; dup {
+						t.Fatalf("seeds %d and %d produced the same trace hash", prev, seed)
+					}
+					seen[hashes[0]] = seed
 				}
-				if prev, dup := seen[a]; dup {
-					t.Fatalf("seeds %d and %d produced the same trace hash", prev, seed)
-				}
-				seen[a] = seed
-			}
-		})
+			})
+		}
 	}
 }
 

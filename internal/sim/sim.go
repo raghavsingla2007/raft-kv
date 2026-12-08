@@ -45,6 +45,33 @@ type simNode struct {
 	pending *raft.Ready
 	// tickMicros is this node's tick interval, including clock skew.
 	tickMicros int64
+	// sm is the stand-in state machine; volatile, rebuilt after a restart.
+	sm hashChain
+}
+
+// hashChain is the stand-in state machine used until the KV store exists
+// (chunk 3): it folds every applied entry into a running FNV-1a hash, so two
+// replicas that applied the same entries in the same order have the same
+// hash, and any difference in content or order shows.
+type hashChain struct {
+	applied uint64
+	hash    uint64
+}
+
+const fnvOffset64, fnvPrime64 = 14695981039346656037, 1099511628211
+
+func (h *hashChain) reset() { *h = hashChain{hash: fnvOffset64} }
+
+func (h *hashChain) apply(e raft.Entry) {
+	var b [17]byte
+	binary.LittleEndian.PutUint64(b[0:], e.Index)
+	binary.LittleEndian.PutUint64(b[8:], e.Term)
+	b[16] = byte(e.Type)
+	for _, c := range append(b[:], e.Data...) {
+		h.hash ^= uint64(c)
+		h.hash *= fnvPrime64
+	}
+	h.applied = e.Index
 }
 
 // Sim is one simulated cluster. It is single-threaded and not safe for
@@ -140,6 +167,7 @@ func (s *Sim) start(i int) error {
 	nd.alive = true
 	nd.incarnation++
 	nd.pending = nil
+	nd.sm.reset()
 	s.schedule(&event{at: s.now + uniform(s.rng, 0, nd.tickMicros-1), kind: evTick, node: i, incarnation: nd.incarnation})
 	return nil
 }
@@ -217,6 +245,68 @@ func (s *Sim) Leader() (id raft.ID, ok bool) {
 		}
 	}
 	return raft.None, false
+}
+
+// Crash simulates a power loss at node id (docs/PLAN.md §7.3): its volatile
+// state, its outstanding Ready (whose messages were never sent) and its
+// state machine are gone, and MemStorage resolves the writes whose sync had
+// not completed according to mode. Events already scheduled for the node
+// are ignored; messages in flight to it are dropped while it is down.
+func (s *Sim) Crash(id raft.ID, mode storage.CrashMode) (storage.CrashReport, error) {
+	nd := s.nodes[s.pos(id)]
+	if !nd.alive {
+		return storage.CrashReport{}, ErrNodeDown
+	}
+	rep := nd.st.Crash(mode, s.rng)
+	nd.alive = false
+	nd.pending = nil
+	nd.incarnation++
+	return rep, nil
+}
+
+// Restart starts a crashed node again from its durable state with a fresh
+// raft.Node and an empty state machine that re-applies entries as they are
+// committed again. The checker verifies the durable state first: its term
+// covers every term the node sent, and its log satisfies Log Matching.
+func (s *Sim) Restart(id raft.ID) error {
+	i := s.pos(id)
+	nd := s.nodes[i]
+	if nd.alive {
+		return fmt.Errorf("sim: restart of node %d, which is running", id)
+	}
+	rs, err := nd.st.Load()
+	if err != nil {
+		return err
+	}
+	if err := s.inv.OnRestart(s.now, id, rs); err != nil {
+		s.fail(err)
+		return s.err
+	}
+	return s.start(i)
+}
+
+// Applied returns node id's stand-in state machine: the last applied index
+// and the hash chain over every entry applied up to it.
+func (s *Sim) Applied(id raft.ID) (index, hash uint64) {
+	sm := s.nodes[s.pos(id)].sm
+	return sm.applied, sm.hash
+}
+
+// CheckConvergence checks that every live node applied the same entries and
+// reached the same state-machine hash (docs/PLAN.md §7.5). A violation also
+// stops the run.
+func (s *Sim) CheckConvergence() error {
+	var reps []invariants.Replica
+	for _, nd := range s.nodes {
+		if nd.alive {
+			reps = append(reps, invariants.Replica{ID: nd.id, Applied: nd.sm.applied, Hash: nd.sm.hash})
+		}
+	}
+	if err := s.inv.CheckConvergence(s.now, reps); err != nil {
+		s.fail(err)
+		return err
+	}
+	return nil
 }
 
 // ErrNodeDown is returned by Propose on a node that is not running.
@@ -407,6 +497,9 @@ func (s *Sim) syncComplete(e *event) {
 			s.fail(err)
 			return
 		}
+		for _, e := range rd.CommittedEntries {
+			nd.sm.apply(e)
+		}
 		if s.onApply != nil {
 			s.onApply(s.now, nd.id, rd.CommittedEntries)
 		}
@@ -474,7 +567,8 @@ func (s *Sim) record(e *event, node int, m *raft.Message) {
 	if node >= 0 && s.nodes[node].alive {
 		st = s.nodes[node].rn.Status()
 		b = append(b, byte(st.Role))
-		for _, v := range []uint64{st.Term, uint64(st.Vote), uint64(st.Lead), st.Commit, st.LastIndex} {
+		sm := s.nodes[node].sm
+		for _, v := range []uint64{st.Term, uint64(st.Vote), uint64(st.Lead), st.Commit, st.LastIndex, sm.applied, sm.hash} {
 			b = binary.LittleEndian.AppendUint64(b, v)
 		}
 	}
@@ -499,7 +593,7 @@ func (s *Sim) writeTrace(e *event, node int, m *raft.Message, st raft.Status) {
 		line += fmt.Sprintf(" %s %d->%d t%d", m.Type, m.From, m.To, m.Term)
 	}
 	if node >= 0 && s.nodes[node].alive {
-		line += fmt.Sprintf(" | %s t%d lead=%d commit=%d last=%d", st.Role, st.Term, st.Lead, st.Commit, st.LastIndex)
+		line += fmt.Sprintf(" | %s t%d lead=%d commit=%d last=%d applied=%d", st.Role, st.Term, st.Lead, st.Commit, st.LastIndex, s.nodes[node].sm.applied)
 	}
 	fmt.Fprintln(s.trace, line)
 }

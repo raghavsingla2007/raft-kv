@@ -473,7 +473,7 @@ A run has three phases. During **chaos** (e.g. 30 s virtual) clients run continu
 `go run ./cmd/raftkv-sim -seed 8231 -profile chaos -duration 30s   # commit a1b2c3d, go1.27.4, result=SAFETY_VIOLATION(LeaderCompleteness) at t=12.345s`
 Profiles are named, versioned config structs in code, so the seed plus the profile name fully determine a run for a given commit and Go version (§7.2).
 
-**Regression seeds:** each fixed bug adds `testdata/seeds/<bug-name>.txt` (seed + profile) and a named test `TestRegression_<BugName>` that replays it. File format: `key=value` lines `seed=<n>` and `profile=<name>`; lines starting with `#` are comments describing the bug.
+**Regression seeds:** each fixed bug adds `testdata/seeds/<bug-name>.txt` (seed + profile + kind) and a named test `TestRegression_<BugName>` that replays it. File format: `key=value` lines `seed=<n>`, `profile=<name>` and `kind=impl|oracle`; lines starting with `#` are comments describing the bug. **`kind=impl`** marks a bug in raft, kv, client or storage code (the system was wrong); **`kind=oracle`** marks a bug in test or checker logic (the system was right, the check was wrong). The seed loader rejects a file without a valid kind (`TestSeeds_EveryFileIsValid`), so every seed is classified. Only `kind=impl` seeds count as "bugs found by chaos and fixed" (§15); oracle bugs are reported separately.
 
 ### 7.4 Linearizability (Porcupine)
 
@@ -838,7 +838,8 @@ Every task lists its commit message, acceptance criteria and checks. "check" = `
 | Chaos seeds passed / run (by category) | `make chaos SEEDS=1000 PROFILE=chaos` | `bench/results/<date>-chaos-chaos.json` |
 | Snapshot chaos seeds passed | `make chaos SEEDS=1000 PROFILE=snapshot` | `bench/results/<date>-chaos-snapshot.json` |
 | Mutation bugs caught / injected | `make harness-selftest` | `bench/results/<date>-selftest.json` |
-| Bugs found by chaos and fixed | `ls testdata/seeds/` | `testdata/seeds/*.txt` |
+| Bugs found by chaos and fixed (**`kind=impl` only**: bugs in raft/kv/client/storage code) | `grep -l '^kind=impl$' testdata/seeds/*.txt \| wc -l` | `testdata/seeds/*.txt` |
+| Test/checker (oracle) bugs found by chaos, reported separately and never added to the row above | `grep -l '^kind=oracle$' testdata/seeds/*.txt \| wc -l` | `testdata/seeds/*.txt` |
 | Test count (top-level tests and subtests separately, from `go test -json`) | `make test-count` | `bench/results/<date>-testcount.txt` |
 
 ---

@@ -77,7 +77,7 @@ Requirements:
 - `internal/raft` stays pure (PLAN.md §4.1). Inside it, peer order is a sorted slice; never range over a map where order can matter.
 - No panics in library code except for invariant violations (messages prefixed `raft: invariant violated:`). Return errors otherwise.
 - Table-driven tests. Name tests after the rule they check (`TestVote_RejectsStaleLog`, `TestFigure8`).
-- **Every bug fix comes with a regression test.** A chaos seed that found a bug becomes `testdata/seeds/<name>.txt` plus `TestRegression_<Name>`, and the fix commit is `fix(<pkg>): <root cause>`.
+- **Every bug fix comes with a regression test.** A chaos seed that found a bug becomes `testdata/seeds/<name>.txt` plus `TestRegression_<Name>`, and the fix commit is `fix(<pkg>): <root cause>`. Every seed file has `kind=impl` (a bug in raft/kv/client/storage code) or `kind=oracle` (a bug in test or checker logic); the seed loader rejects a file without a kind. Only `kind=impl` seeds count as "bugs found by chaos and fixed" (PLAN.md §15); oracle bugs are reported separately.
 - Cite the paper section in comments where a rule is implemented (`// §5.4.2: only commit entries from the current term`).
 - Real-transport tests assert eventual outcomes with deadlines, never exact timings.
 

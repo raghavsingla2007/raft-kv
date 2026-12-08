@@ -261,24 +261,41 @@ func TestCrashRestart_Scenarios(t *testing.T) {
 // That is legal Raft (the term-9 entry never reached a majority, and the
 // leader of term 10 held the uncommitted term-6 entry and committed it with
 // its no-op); the bug was in the scenario's oracle, which assumed a lost
-// proposal can only be replaced by a newer-term entry. No invariant fired.
+// proposal can only be replaced by a newer-term entry, so the seed file is
+// kind=oracle. No invariant fired.
 func TestRegression_LostProposalReplacedByOlderTermEntry(t *testing.T) {
-	seed, profile := loadSeed(t, "lost-proposal-older-term")
-	st := runCrashRestart(t, newSim(t, seed, profile))
-	t.Logf("seed %d profile %s: %d lost proposals, %d replaced by an older-term entry", seed, profile, st.lost, st.lostToOlder)
+	f := loadSeed(t, "lost-proposal-older-term")
+	if f.kind != seedKindOracle {
+		t.Fatalf("kind = %s, want %s: the bug was in the scenario's oracle", f.kind, seedKindOracle)
+	}
+	st := runCrashRestart(t, newSim(t, f.seed, f.profile))
+	t.Logf("seed %d profile %s: %d lost proposals, %d replaced by an older-term entry", f.seed, f.profile, st.lost, st.lostToOlder)
 	if st.lostToOlder == 0 {
-		t.Fatalf("seed %d profile %s no longer produces a lost proposal replaced by an older-term entry: re-pin the seed (the run changed)", seed, profile)
+		t.Fatalf("seed %d profile %s no longer produces a lost proposal replaced by an older-term entry: re-pin the seed (the run changed)", f.seed, f.profile)
 	}
 }
 
-// loadSeed reads a regression seed file: "key=value" lines for seed and
-// profile; lines starting with # are comments.
-func loadSeed(t *testing.T, name string) (seed uint64, profile string) {
-	t.Helper()
-	data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "seeds", name+".txt"))
-	if err != nil {
-		t.Fatal(err)
-	}
+// Seed kinds (docs/PLAN.md §7.3, §15). Every regression seed file says
+// which kind of bug its seed found.
+const (
+	// seedKindImpl: a bug in raft, kv, client or storage code.
+	seedKindImpl = "impl"
+	// seedKindOracle: a bug in test or checker logic (the system was right).
+	seedKindOracle = "oracle"
+)
+
+// seedFile is a parsed regression seed file.
+type seedFile struct {
+	seed    uint64
+	profile string
+	kind    string
+}
+
+// parseSeed parses a regression seed file: "key=value" lines for seed,
+// profile and kind (impl or oracle); lines starting with # are comments.
+// Every key is required, and a file without a valid kind is rejected.
+func parseSeed(name string, data []byte) (seedFile, error) {
+	var f seedFile
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -287,21 +304,84 @@ func loadSeed(t *testing.T, name string) (seed uint64, profile string) {
 		k, v, ok := strings.Cut(line, "=")
 		switch {
 		case !ok:
-			t.Fatalf("%s: malformed line %q", name, line)
+			return f, fmt.Errorf("%s: malformed line %q", name, line)
 		case k == "seed":
-			if seed, err = strconv.ParseUint(v, 10, 64); err != nil {
-				t.Fatalf("%s: %v", name, err)
+			var err error
+			if f.seed, err = strconv.ParseUint(v, 10, 64); err != nil {
+				return f, fmt.Errorf("%s: %v", name, err)
 			}
 		case k == "profile":
-			profile = v
+			f.profile = v
+		case k == "kind":
+			if v != seedKindImpl && v != seedKindOracle {
+				return f, fmt.Errorf("%s: kind %q, want %s or %s", name, v, seedKindImpl, seedKindOracle)
+			}
+			f.kind = v
 		default:
-			t.Fatalf("%s: unknown key %q", name, k)
+			return f, fmt.Errorf("%s: unknown key %q", name, k)
 		}
 	}
-	if seed == 0 || profile == "" {
-		t.Fatalf("%s: needs seed and profile", name)
+	if f.seed == 0 || f.profile == "" {
+		return f, fmt.Errorf("%s: needs seed and profile", name)
 	}
-	return seed, profile
+	if f.kind == "" {
+		return f, fmt.Errorf("%s: needs kind=%s or kind=%s", name, seedKindImpl, seedKindOracle)
+	}
+	return f, nil
+}
+
+const seedDir = "../../testdata/seeds"
+
+// loadSeed reads and parses testdata/seeds/<name>.txt.
+func loadSeed(t *testing.T, name string) seedFile {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(seedDir, name+".txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := parseSeed(name, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func TestSeeds_ParseRequiresKind(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+		want seedFile
+		ok   bool
+	}{
+		{"impl", "# c\nseed=7\nprofile=calm\nkind=impl\n", seedFile{7, "calm", seedKindImpl}, true},
+		{"oracle", "seed=8\nprofile=lossy\nkind=oracle", seedFile{8, "lossy", seedKindOracle}, true},
+		{"no kind", "seed=7\nprofile=calm\n", seedFile{}, false},
+		{"unknown kind", "seed=7\nprofile=calm\nkind=flaky\n", seedFile{}, false},
+		{"no seed", "profile=calm\nkind=impl\n", seedFile{}, false},
+		{"unknown key", "seed=7\nprofile=calm\nkind=impl\nwhy=x\n", seedFile{}, false},
+		{"malformed", "seed 7\n", seedFile{}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseSeed(tt.name, []byte(tt.data))
+			if (err == nil) != tt.ok || (tt.ok && got != tt.want) {
+				t.Fatalf("parseSeed = %+v, %v; want %+v, ok=%v", got, err, tt.want, tt.ok)
+			}
+		})
+	}
+}
+
+// TestSeeds_EveryFileIsValid: every committed regression seed parses, so
+// none lacks a kind.
+func TestSeeds_EveryFileIsValid(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join(seedDir, "*.txt"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no seed files (err %v)", err)
+	}
+	for _, path := range files {
+		name := strings.TrimSuffix(filepath.Base(path), ".txt")
+		loadSeed(t, name)
+	}
 }
 
 // TestSim_CrashAndRestart checks the crash/restart API: a crashed node is

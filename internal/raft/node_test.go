@@ -152,11 +152,12 @@ func TestPropose_CopiesCommand(t *testing.T) {
 	forceLeader(n, 1)
 	cmd := []byte("abc")
 	idx, term, err := n.Propose(cmd)
-	if err != nil || idx != 1 || term != 1 {
-		t.Fatalf("Propose = (%d, %d, %v), want (1, 1, nil)", idx, term, err)
+	// Index 1 holds the leader's no-op (§8).
+	if err != nil || idx != 2 || term != 1 {
+		t.Fatalf("Propose = (%d, %d, %v), want (2, 1, nil)", idx, term, err)
 	}
 	cmd[0] = 'z'
-	if got := string(n.log.entries[0].Data); got != "abc" {
+	if got := string(n.log.entries[idx-1].Data); got != "abc" {
 		t.Fatalf("entry data = %q; Propose must copy the command", got)
 	}
 }
@@ -174,8 +175,9 @@ func TestReady_OneOutstandingAtATime(t *testing.T) {
 	if rd.HardState == nil || *rd.HardState != (HardState{Term: 2, Vote: 1}) {
 		t.Fatalf("HardState = %v, want {2 1}", rd.HardState)
 	}
-	if len(rd.Entries) != 1 || rd.Entries[0].Index != 1 {
-		t.Fatalf("Entries = %v, want entry 1", rd.Entries)
+	// The leader's no-op (§8) and the proposal.
+	if len(rd.Entries) != 2 || rd.Entries[0].Type != EntryNoop || rd.Entries[1].Index != 2 {
+		t.Fatalf("Entries = %v, want the no-op at 1 and the proposal at 2", rd.Entries)
 	}
 
 	// While the Ready is outstanding, new work accumulates but no new Ready
@@ -198,8 +200,8 @@ func TestReady_OneOutstandingAtATime(t *testing.T) {
 	if rd.HardState != nil {
 		t.Fatalf("HardState = %v, want nil (unchanged)", rd.HardState)
 	}
-	if len(rd.Entries) != 1 || rd.Entries[0].Index != 2 {
-		t.Fatalf("Entries = %v, want only entry 2", rd.Entries)
+	if len(rd.Entries) != 1 || rd.Entries[0].Index != 3 {
+		t.Fatalf("Entries = %v, want only entry 3", rd.Entries)
 	}
 	n.Advance(rd)
 	if n.HasReady() {

@@ -233,6 +233,7 @@ func (n *Node) Advance(rd Ready) {
 	}
 	n.outstanding = false
 	n.log.stableAfter(rd.Entries)
+	n.selfPersisted()
 	if k := len(rd.CommittedEntries); k > 0 {
 		n.applied = rd.CommittedEntries[k-1].Index
 	}

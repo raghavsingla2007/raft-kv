@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -27,6 +28,9 @@ type Config struct {
 	// OnSend, if non-nil, is called for every message at the moment it
 	// leaves its sender (tests use it to check the driver contract).
 	OnSend func(now int64, m raft.Message)
+	// OnApply, if non-nil, is called with every batch of committed entries
+	// a node applies, in order.
+	OnApply func(now int64, id raft.ID, ents []raft.Entry)
 }
 
 // simNode is the simulator's driver state for one Raft node.
@@ -55,8 +59,9 @@ type Sim struct {
 	nodes []*simNode
 	net   *Net
 
-	inv    *invariants.Checker
-	onSend func(now int64, m raft.Message)
+	inv     *invariants.Checker
+	onSend  func(now int64, m raft.Message)
+	onApply func(now int64, id raft.ID, ents []raft.Entry)
 
 	hash   hash.Hash
 	trace  io.Writer
@@ -74,12 +79,13 @@ func New(cfg Config) (*Sim, error) {
 		return nil, err
 	}
 	s := &Sim{
-		prof:   p,
-		rng:    rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9e3779b97f4a7c15)),
-		net:    newNet(p.Nodes, p.Net),
-		hash:   sha256.New(),
-		trace:  cfg.Trace,
-		onSend: cfg.OnSend,
+		prof:    p,
+		rng:     rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9e3779b97f4a7c15)),
+		net:     newNet(p.Nodes, p.Net),
+		hash:    sha256.New(),
+		trace:   cfg.Trace,
+		onSend:  cfg.OnSend,
+		onApply: cfg.OnApply,
 	}
 	s.seedLn = fmt.Sprintf("seed=%d profile=%s/v%d", cfg.Seed, p.Name, p.Version)
 	for i := range p.Nodes {
@@ -206,6 +212,27 @@ func (s *Sim) Leader() (id raft.ID, ok bool) {
 		}
 	}
 	return raft.None, false
+}
+
+// ErrNodeDown is returned by Propose on a node that is not running.
+var ErrNodeDown = errors.New("sim: node is down")
+
+// Propose hands data to node id as a client command, as a request reaching
+// that node would. It returns what raft.Node.Propose returned (for example
+// a *raft.NotLeaderError), or ErrNodeDown.
+func (s *Sim) Propose(id raft.ID, data []byte) (index, term uint64, err error) {
+	i := s.pos(id)
+	nd := s.nodes[i]
+	if !nd.alive {
+		return 0, 0, ErrNodeDown
+	}
+	index, term, err = nd.rn.Propose(data)
+	if err != nil {
+		return 0, 0, err
+	}
+	s.check(i)
+	s.pump(i)
+	return index, term, nil
 }
 
 // Isolate cuts every link to and from node id.
@@ -359,6 +386,9 @@ func (s *Sim) syncComplete(e *event) {
 	s.record(e, e.node, nil)
 	for _, m := range rd.Messages {
 		s.send(m)
+	}
+	if len(rd.CommittedEntries) > 0 && s.onApply != nil {
+		s.onApply(s.now, nd.id, rd.CommittedEntries)
 	}
 	nd.rn.Advance(rd)
 	s.check(e.node)

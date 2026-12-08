@@ -24,10 +24,55 @@ type progress struct {
 
 // resetProgress reinitializes the leader state after an election (Fig. 2,
 // "Volatile state on leaders"): nextIndex = lastIndex+1, matchIndex = 0.
+// The leader's own slot tracks what it has durably persisted (§4.5 of the
+// plan): it counts toward a majority only for those entries.
 func (n *Node) resetProgress() {
 	n.prs = make([]progress, len(n.peers))
 	for i := range n.prs {
 		n.prs[i] = progress{next: n.log.lastIndex() + 1}
+	}
+	n.prs[n.selfIndex()].match = n.log.stableTo
+}
+
+// selfIndex is this node's position in the sorted peer list.
+func (n *Node) selfIndex() int {
+	i, _ := n.peerIndex(n.id)
+	return i
+}
+
+// maybeCommit advances commitIndex on the leader (Fig. 2, Leaders rule 4,
+// §5.4.2): to the largest N such that a majority has matchIndex >= N and
+// log[N].term == currentTerm. Entries of earlier terms are never committed
+// by counting replicas; they commit only indirectly, when an entry of the
+// current term after them commits (Fig. 8, pitfall P3).
+func (n *Node) maybeCommit() {
+	matches := make([]uint64, len(n.prs))
+	for i, pr := range n.prs {
+		matches[i] = pr.match
+	}
+	slices.Sort(matches)
+	// At least quorum() nodes have match >= this value.
+	N := matches[len(matches)-n.quorum()]
+	if N <= n.commit {
+		return
+	}
+	// §5.4.2: only commit entries from the current term by counting
+	// replicas.
+	if t, _ := n.log.term(N); t == n.term {
+		n.commit = N
+	}
+}
+
+// selfPersisted records, on the leader, that its log is durable up to
+// stableTo, which may complete a majority.
+func (n *Node) selfPersisted() {
+	if n.role != RoleLeader {
+		return
+	}
+	self := &n.prs[n.selfIndex()]
+	if n.log.stableTo > self.match {
+		self.match = n.log.stableTo
+		n.maybeCommit()
 	}
 }
 
@@ -151,9 +196,16 @@ func (n *Node) handleApp(m Message) {
 		}
 	}
 
+	// Fig. 2 AppendEntries rule 5: commitIndex = min(leaderCommit, index of
+	// last new entry). Entries past the last new one may still conflict
+	// with the leader's log, so leaderCommit alone is not safe (pitfall P9).
+	// commitIndex never decreases.
+	lastNew := m.PrevLogIndex + uint64(len(m.Entries))
+	n.commit = max(n.commit, min(m.LeaderCommit, lastNew))
+
 	// MatchIndex echoes the request, never our log length: entries past it
 	// may not match the leader's (pitfall P7).
-	n.send(Message{Type: MsgAppResp, To: m.From, Success: true, MatchIndex: m.PrevLogIndex + uint64(len(m.Entries))})
+	n.send(Message{Type: MsgAppResp, To: m.From, Success: true, MatchIndex: lastNew})
 }
 
 // handleAppResp processes a MsgAppResp of the current term. Replies from
@@ -173,6 +225,7 @@ func (n *Node) handleAppResp(m Message) error {
 		}
 		pr.match = m.MatchIndex
 		pr.next = max(pr.next, pr.match+1)
+		n.maybeCommit()
 		// One batch at a time: the next one leaves as soon as the previous
 		// one is acknowledged.
 		if pr.next <= n.log.lastIndex() {

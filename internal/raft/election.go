@@ -76,8 +76,10 @@ func (n *Node) grantedVotes() int {
 }
 
 // becomeLeader takes over leadership of the current term: it reinitializes
-// nextIndex and matchIndex (Fig. 2) and asserts leadership right away with
-// an append to every peer (§5.2).
+// nextIndex and matchIndex (Fig. 2), appends a no-op entry in its term (§8)
+// and asserts leadership right away by sending it to every peer (§5.2).
+// The no-op lets the leader commit entries of earlier terms promptly, which
+// the §5.4.2 rule otherwise delays until the next client command.
 func (n *Node) becomeLeader() {
 	n.role = RoleLeader
 	n.lead = n.id
@@ -85,7 +87,10 @@ func (n *Node) becomeLeader() {
 	n.heartbeatElapsed = 0
 	n.electionElapsed = 0
 	n.resetProgress()
+	n.log.append(Entry{Index: n.log.lastIndex() + 1, Term: n.term, Type: EntryNoop})
 	n.bcastAppend()
+	// A single-node cluster commits as soon as the no-op is durable.
+	n.maybeCommit()
 }
 
 // tickElection advances the election timer of a follower or candidate and

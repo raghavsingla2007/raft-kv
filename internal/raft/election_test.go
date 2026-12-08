@@ -15,6 +15,10 @@ type network struct {
 	cut   map[[2]ID]bool // directed links that drop messages
 	// observe, if non-nil, sees every message that is delivered.
 	observe func(Message)
+	// filter, if non-nil, may rewrite a message or drop it (ok = false).
+	filter func(Message) (m Message, ok bool)
+	// applied records each node's CommittedEntries, in order.
+	applied map[ID][]Entry
 }
 
 func newNetwork(t *testing.T, n int) *network {
@@ -26,7 +30,7 @@ func newNetwork(t *testing.T, n int) *network {
 // node's restored durable state; mutate, if non-nil, adjusts each config.
 func newNetworkFrom(t *testing.T, n int, state func(ID) RestoredState, mutate func(*Config)) *network {
 	t.Helper()
-	nw := &network{t: t, nodes: make(map[ID]*Node), cut: make(map[[2]ID]bool)}
+	nw := &network{t: t, nodes: make(map[ID]*Node), cut: make(map[[2]ID]bool), applied: make(map[ID][]Entry)}
 	for i := 1; i <= n; i++ {
 		id := ID(i)
 		cfg := testConfig(id, n)
@@ -45,6 +49,12 @@ func newNetworkFrom(t *testing.T, n int, state func(ID) RestoredState, mutate fu
 		nw.nodes[id] = nd
 	}
 	return nw
+}
+
+// heal restores every link and removes the filter.
+func (nw *network) heal() {
+	nw.cut = make(map[[2]ID]bool)
+	nw.filter = nil
 }
 
 // isolate cuts every link to and from id.
@@ -67,6 +77,7 @@ func (nw *network) settle() {
 			for n.HasReady() {
 				rd := n.Ready()
 				inflight = append(inflight, rd.Messages...)
+				nw.applied[id] = append(nw.applied[id], rd.CommittedEntries...)
 				n.Advance(rd)
 			}
 		}
@@ -76,6 +87,12 @@ func (nw *network) settle() {
 		for _, m := range inflight {
 			if nw.cut[[2]ID{m.From, m.To}] {
 				continue
+			}
+			if nw.filter != nil {
+				var ok bool
+				if m, ok = nw.filter(m); !ok {
+					continue
+				}
 			}
 			if nw.observe != nil {
 				nw.observe(m)
@@ -413,7 +430,10 @@ func TestStepDown_OnHigherTerm(t *testing.T) {
 			if n.role != RoleLeader {
 				t.Fatal("setup: not leader")
 			}
-			n.log.append(Entry{Index: 1, Term: 1}) // makes the MsgVote's empty log stale
+			// The leader's no-op already makes the MsgVote's empty log stale.
+			if n.log.lastIndex() == 0 {
+				t.Fatal("setup: the new leader did not append its no-op")
+			}
 			return n
 		}},
 		{"candidate", func(t *testing.T) *Node {

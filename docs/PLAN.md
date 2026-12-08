@@ -744,7 +744,7 @@ Every task lists its commit message, acceptance criteria and checks. "check" = `
 - **1.4** `feat(storage): add Storage interface and MemStorage with crash model`. Accept: pending/durable layers with sync completion as a separate call (§4.6); unit tests for both crash modes, including "crash between Save and sync completion loses the pending writes". Checks: check.
 - **1.5** `feat(sim): add event loop, virtual clock, SimNet and seeded RNG`. Accept: single goroutine; heap ordered by (time, seq); sync-complete events; directed link matrix; delay/loss/dup; one PCG master RNG; trace hasher. Checks: check.
 - **1.6** `feat(raft): implement leader election with randomized timeouts`. Accept: §5.2 / §5.4.1 rules; unit tests for vote granting, up-to-date check, step-down on higher term, timer reset rules (P4, P5, P6, P11, P13). Checks: check.
-- **1.7** `test(sim): add election scenarios, election-safety invariant and determinism test`. Accept: a leader is elected in all of 200 seeds; isolate leader → new leader; Election Safety checked after every step; `TestDeterminism` passes for 20 seeds × 2 profiles. Checks: check.
+- **1.7** `test(sim): add election scenarios, election-safety invariant and determinism test`. Accept: a leader is elected in all of 200 seeds (per profile); isolate leader → new leader; Election Safety checked after every step; `TestDeterminism` passes for 20 seeds × 2 profiles. Also lands the §7.5 vote-uniqueness check (on sent `MsgVoteResp{granted}`, live in every run) and term monotonicity (within a lifetime live; the across-restart check is implemented and unit-tested, and runs live once 2.6 adds restarts). Checks: check.
 - *Manual:* push and confirm Actions runs.
 
 ### Chunk 2: Log replication, commit, apply, persistence, invariants, crash/restart in sim (≈5 h)
@@ -752,8 +752,8 @@ Every task lists its commit message, acceptance criteria and checks. "check" = `
 - **2.2** `feat(raft): add conflict term/index fast backup`. Accept: unit tests for too-short logs, conflicting terms, leader with/without conflictTerm. Checks: check.
 - **2.3** `feat(raft): commit only current-term entries and emit committed entries in order`. Accept: §5.4.2; leader no-op; self-counting only after persistence; `TestFigure8` (P3); follower min rule (P9). Checks: check.
 - **2.4** `feat(raft): enforce persistence ordering through Ready`. Accept: the sim driver releases messages only at sync completion and a contract test asserts no message leaves while its Ready is pending (P20); P1/P2 unit tests. Checks: check.
-- **2.5** `test(sim): check Figure 3 safety invariants after every step`. Accept: all §7.5 invariants implemented (term and vote checks based on sent messages), with a unit test per invariant using a hand-built violating state. Checks: check.
-- **2.6** `feat(sim): add crash and restart with durable state`. Accept: crash/restart scenarios, including crashes between `Save` and sync completion in both crash modes, pass all invariants over 200 seeds; stale-reply tests (P7). Checks: check.
+- **2.5** `test(sim): check Figure 3 safety invariants after every step`. Accept: the remaining §7.5 invariants implemented (Election Safety, vote uniqueness and term monotonicity landed in 1.7), with a unit test per invariant using a hand-built violating state. Checks: check.
+- **2.6** `feat(sim): add crash and restart with durable state`. Accept: the sim calls the term-monotonicity restart check (`OnRestart`); crash/restart scenarios, including crashes between `Save` and sync completion in both crash modes, pass all invariants over 200 seeds; stale-reply tests (P7). Checks: check.
 
 ### Chunk 3: KV, sessions, client state machine, sim clients, Porcupine (≈3.5 h)
 - **3.1** `feat(kv): add state machine with Get/Put/Delete and session dedup`. Accept: deterministic codec; dedup tests (`Seq == LastSeq` → cached result; `Seq < LastSeq` → `ErrStale`, not executed, P21). Checks: check.

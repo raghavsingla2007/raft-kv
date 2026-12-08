@@ -14,6 +14,7 @@ import (
 	"math/rand/v2"
 
 	"github.com/raghavsingla2007/raft-kv/internal/raft"
+	"github.com/raghavsingla2007/raft-kv/internal/sim/invariants"
 	"github.com/raghavsingla2007/raft-kv/internal/storage"
 )
 
@@ -23,6 +24,9 @@ type Config struct {
 	Profile Profile
 	// Trace, if non-nil, receives one text line per processed event.
 	Trace io.Writer
+	// OnSend, if non-nil, is called for every message at the moment it
+	// leaves its sender (tests use it to check the driver contract).
+	OnSend func(now int64, m raft.Message)
 }
 
 // simNode is the simulator's driver state for one Raft node.
@@ -51,6 +55,9 @@ type Sim struct {
 	nodes []*simNode
 	net   *Net
 
+	inv    *invariants.Checker
+	onSend func(now int64, m raft.Message)
+
 	hash   hash.Hash
 	trace  io.Writer
 	steps  uint64
@@ -67,16 +74,18 @@ func New(cfg Config) (*Sim, error) {
 		return nil, err
 	}
 	s := &Sim{
-		prof:  p,
-		rng:   rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9e3779b97f4a7c15)),
-		net:   newNet(p.Nodes, p.Net),
-		hash:  sha256.New(),
-		trace: cfg.Trace,
+		prof:   p,
+		rng:    rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9e3779b97f4a7c15)),
+		net:    newNet(p.Nodes, p.Net),
+		hash:   sha256.New(),
+		trace:  cfg.Trace,
+		onSend: cfg.OnSend,
 	}
 	s.seedLn = fmt.Sprintf("seed=%d profile=%s/v%d", cfg.Seed, p.Name, p.Version)
 	for i := range p.Nodes {
 		s.ids = append(s.ids, raft.ID(i+1))
 	}
+	s.inv = invariants.New(s.ids)
 	// Per-node randomness and clock skew come from the master RNG, in node
 	// order, at construction (docs/PLAN.md §7.2).
 	for i, id := range s.ids {
@@ -171,6 +180,34 @@ func (s *Sim) Alive(id raft.ID) bool { return s.nodes[s.pos(id)].alive }
 // Storage returns node id's storage (read-only use by checks and tests).
 func (s *Sim) Storage(id raft.ID) *storage.MemStorage { return s.nodes[s.pos(id)].st }
 
+// Leader returns the leader acknowledged by a quorum: a live node in the
+// leader role such that a majority of the cluster (itself included) is alive
+// and reports it as the leader of its term. ok is false if there is none.
+func (s *Sim) Leader() (id raft.ID, ok bool) {
+	for _, nd := range s.nodes {
+		if !nd.alive {
+			continue
+		}
+		st := nd.rn.Status()
+		if st.Role != raft.RoleLeader {
+			continue
+		}
+		acks := 0
+		for _, o := range s.nodes {
+			if !o.alive {
+				continue
+			}
+			if os := o.rn.Status(); os.Term == st.Term && os.Lead == st.ID {
+				acks++
+			}
+		}
+		if acks >= len(s.nodes)/2+1 {
+			return st.ID, true
+		}
+	}
+	return raft.None, false
+}
+
 // Isolate cuts every link to and from node id.
 func (s *Sim) Isolate(id raft.ID) { s.net.Isolate(s.pos(id)) }
 
@@ -259,6 +296,7 @@ func (s *Sim) process(e *event) {
 		}
 		nd.rn.Tick()
 		s.record(e, e.node, nil)
+		s.check(e.node)
 		s.pump(e.node)
 		s.schedule(&event{at: s.now + nd.tickMicros, kind: evTick, node: e.node, incarnation: nd.incarnation})
 	case evDeliver:
@@ -273,6 +311,7 @@ func (s *Sim) process(e *event) {
 			return
 		}
 		s.record(e, e.node, &e.msg)
+		s.check(e.node)
 		s.pump(e.node)
 	case evSyncComplete:
 		s.syncComplete(e)
@@ -322,7 +361,16 @@ func (s *Sim) syncComplete(e *event) {
 		s.send(m)
 	}
 	nd.rn.Advance(rd)
+	s.check(e.node)
 	s.pump(e.node)
+}
+
+// check runs the invariant checks on node i after a step (docs/PLAN.md
+// §7.5); a violation stops the run.
+func (s *Sim) check(i int) {
+	if err := s.inv.AfterStep(s.now, s.nodes[i].rn.Status()); err != nil {
+		s.fail(err)
+	}
 }
 
 // send hands a released message to SimNet.
@@ -331,6 +379,12 @@ func (s *Sim) send(m raft.Message) {
 	if from < 0 || from >= len(s.nodes) || to < 0 || to >= len(s.nodes) {
 		s.fail(fmt.Errorf("message %v from %d to unknown node %d", m.Type, m.From, m.To))
 		return
+	}
+	if err := s.inv.OnSend(s.now, m); err != nil {
+		s.fail(err)
+	}
+	if s.onSend != nil {
+		s.onSend(s.now, m)
 	}
 	for _, d := range s.net.plan(s.rng, from, to) {
 		s.schedule(&event{at: s.now + d, kind: evDeliver, node: to, msg: m})

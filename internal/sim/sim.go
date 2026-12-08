@@ -14,6 +14,7 @@ import (
 	"io"
 	"math/rand/v2"
 
+	"github.com/raghavsingla2007/raft-kv/internal/kv"
 	"github.com/raghavsingla2007/raft-kv/internal/raft"
 	"github.com/raghavsingla2007/raft-kv/internal/sim/invariants"
 	"github.com/raghavsingla2007/raft-kv/internal/storage"
@@ -48,33 +49,13 @@ type simNode struct {
 	out []outMsg
 	// tickMicros is this node's tick interval, including clock skew.
 	tickMicros int64
-	// sm is the stand-in state machine; volatile, rebuilt after a restart.
-	sm hashChain
-}
-
-// hashChain is the stand-in state machine used until the KV store exists
-// (chunk 3): it folds every applied entry into a running FNV-1a hash, so two
-// replicas that applied the same entries in the same order have the same
-// hash, and any difference in content or order shows.
-type hashChain struct {
+	// sm is the KV state machine and applied the last index applied to it;
+	// both are volatile and rebuilt after a restart by re-applying.
+	sm      *kv.StateMachine
 	applied uint64
-	hash    uint64
-}
-
-const fnvOffset64, fnvPrime64 = 14695981039346656037, 1099511628211
-
-func (h *hashChain) reset() { *h = hashChain{hash: fnvOffset64} }
-
-func (h *hashChain) apply(e raft.Entry) {
-	var b [17]byte
-	binary.LittleEndian.PutUint64(b[0:], e.Index)
-	binary.LittleEndian.PutUint64(b[8:], e.Term)
-	b[16] = byte(e.Type)
-	for _, c := range append(b[:], e.Data...) {
-		h.hash ^= uint64(c)
-		h.hash *= fnvPrime64
-	}
-	h.applied = e.Index
+	// waiters are the client requests this node proposed as leader, waiting
+	// for their entries to be applied (volatile).
+	waiters waiters
 }
 
 // Sim is one simulated cluster. It is single-threaded and not safe for
@@ -93,6 +74,16 @@ type Sim struct {
 	persist *persistChecker
 	onSend  func(now int64, m raft.Message)
 	onApply func(now int64, id raft.ID, ents []raft.Entry)
+
+	clients    []*simClient
+	work       Workload
+	history    []HistoryOp
+	unknownOps int
+	clientNet  clientNetStats
+	// staleApplies counts commands applied with an ErrStale result: delayed
+	// duplicates or stale retries that committed after their client moved
+	// on (P21). They are legal and change nothing.
+	staleApplies int
 
 	hash   hash.Hash
 	trace  io.Writer
@@ -180,7 +171,9 @@ func (s *Sim) start(i int) error {
 	nd.incarnation++
 	nd.pending = nil
 	nd.out = nil
-	nd.sm.reset()
+	nd.sm = kv.New()
+	nd.applied = 0
+	nd.waiters = waiters{}
 	s.schedule(&event{at: s.now + uniform(s.rng, 0, nd.tickMicros-1), kind: evTick, node: i, incarnation: nd.incarnation})
 	return nil
 }
@@ -274,13 +267,14 @@ func (s *Sim) Crash(id raft.ID, mode storage.CrashMode) (storage.CrashReport, er
 	nd.alive = false
 	nd.pending = nil
 	nd.out = nil
+	nd.waiters = waiters{} // lost with the node: their clients time out
 	nd.incarnation++
 	return rep, nil
 }
 
 // Restart starts a crashed node again from its durable state with a fresh
-// raft.Node and an empty state machine that re-applies entries as they are
-// committed again. The checker verifies the durable state first: its term
+// raft.Node and an empty KV state machine that re-applies entries as they
+// are committed again. The checker verifies the durable state first: its term
 // covers every term the node sent, and its log satisfies Log Matching.
 func (s *Sim) Restart(id raft.ID) error {
 	i := s.pos(id)
@@ -299,21 +293,24 @@ func (s *Sim) Restart(id raft.ID) error {
 	return s.start(i)
 }
 
-// Applied returns node id's stand-in state machine: the last applied index
-// and the hash chain over every entry applied up to it.
+// Applied returns node id's last applied index and the StateHash of its KV
+// state machine.
 func (s *Sim) Applied(id raft.ID) (index, hash uint64) {
-	sm := s.nodes[s.pos(id)].sm
-	return sm.applied, sm.hash
+	nd := s.nodes[s.pos(id)]
+	return nd.applied, nd.sm.StateHash()
 }
 
+// KV returns node id's state machine, for read-only use by tests.
+func (s *Sim) KV(id raft.ID) *kv.StateMachine { return s.nodes[s.pos(id)].sm }
+
 // CheckConvergence checks that every live node applied the same entries and
-// reached the same state-machine hash (docs/PLAN.md §7.5). A violation also
-// stops the run.
+// reached the same KV state hash (docs/PLAN.md §7.5). A violation also stops
+// the run.
 func (s *Sim) CheckConvergence() error {
 	var reps []invariants.Replica
 	for _, nd := range s.nodes {
 		if nd.alive {
-			reps = append(reps, invariants.Replica{ID: nd.id, Applied: nd.sm.applied, Hash: nd.sm.hash})
+			reps = append(reps, invariants.Replica{ID: nd.id, Applied: nd.applied, Hash: nd.sm.StateHash()})
 		}
 	}
 	if err := s.inv.CheckConvergence(s.now, reps); err != nil {
@@ -451,6 +448,25 @@ func (s *Sim) process(e *event) {
 		s.pump(e.node)
 	case evSyncComplete:
 		s.syncComplete(e)
+	case evClientStart:
+		s.record(e, -1, nil)
+		s.clientStart(s.clients[e.client])
+	case evClientTimer:
+		s.record(e, -1, nil)
+		c := s.clients[e.client]
+		s.clientActions(c, c.sm.OnTimer(s.now, e.timer))
+	case evClientResp:
+		s.record(e, -1, nil)
+		c := s.clients[e.client]
+		s.clientActions(c, c.sm.OnResponse(s.now, e.cresp.attempt, e.cresp.resp))
+	case evClientReq:
+		nd := s.nodes[e.node]
+		s.record(e, e.node, nil)
+		if !nd.alive {
+			s.clientNet.toDownNode++
+			return // lost: the client times out
+		}
+		s.serveClient(e.node, e.creq)
 	}
 }
 
@@ -520,7 +536,15 @@ func (s *Sim) syncComplete(e *event) {
 			return
 		}
 		for _, e := range rd.CommittedEntries {
-			nd.sm.apply(e)
+			var res kv.Result
+			if e.Type == raft.EntryNormal {
+				res = nd.sm.Apply(e.Data)
+				if errors.Is(res.Err, kv.ErrStale) {
+					s.staleApplies++
+				}
+			}
+			nd.applied = e.Index
+			s.answerAll(nd.waiters.onApply(e.Index, e.Term, res))
 		}
 		if s.onApply != nil {
 			s.onApply(s.now, nd.id, rd.CommittedEntries)
@@ -532,10 +556,17 @@ func (s *Sim) syncComplete(e *event) {
 }
 
 // check runs the invariant checks on node i after a step (docs/PLAN.md
-// §7.5); a violation stops the run.
+// §7.5); a violation stops the run. It also fails the node's waiters once
+// it is no longer the leader of the term they were proposed in.
 func (s *Sim) check(i int) {
-	if err := s.inv.AfterStep(s.now, s.nodes[i].rn); err != nil {
+	nd := s.nodes[i]
+	if err := s.inv.AfterStep(s.now, nd.rn); err != nil {
 		s.fail(err)
+	}
+	if nd.waiters.len() > 0 {
+		if st := nd.rn.Status(); st.Role != raft.RoleLeader || st.Term != nd.waiters.term {
+			s.answerAll(nd.waiters.failAll())
+		}
 	}
 }
 
@@ -586,12 +617,25 @@ func (s *Sim) record(e *event, node int, m *raft.Message) {
 		}
 		b = append(b, boolByte(m.VoteGranted), boolByte(m.Success))
 	}
+	if e.creq != nil {
+		for _, v := range []uint64{uint64(e.creq.client), e.creq.attempt, e.creq.req.Seq} {
+			b = binary.LittleEndian.AppendUint64(b, v)
+		}
+	}
+	if e.kind == evClientStart || e.kind == evClientTimer || e.kind == evClientResp {
+		b = binary.LittleEndian.AppendUint64(b, uint64(e.client))
+		b = binary.LittleEndian.AppendUint64(b, e.timer)
+		if e.cresp != nil {
+			b = binary.LittleEndian.AppendUint64(b, e.cresp.attempt)
+			b = append(b, byte(e.cresp.resp.Status))
+		}
+	}
 	var st raft.Status
 	if node >= 0 && s.nodes[node].alive {
 		st = s.nodes[node].rn.Status()
 		b = append(b, byte(st.Role))
-		sm := s.nodes[node].sm
-		for _, v := range []uint64{st.Term, uint64(st.Vote), uint64(st.Lead), st.Commit, st.LastIndex, sm.applied, sm.hash} {
+		nd := s.nodes[node]
+		for _, v := range []uint64{st.Term, uint64(st.Vote), uint64(st.Lead), st.Commit, st.LastIndex, nd.applied, nd.sm.StateHash()} {
 			b = binary.LittleEndian.AppendUint64(b, v)
 		}
 	}
@@ -607,16 +651,25 @@ func (s *Sim) record(e *event, node int, m *raft.Message) {
 
 func (s *Sim) writeTrace(e *event, node int, m *raft.Message, st raft.Status) {
 	line := fmt.Sprintf("%12.3fms %-7s", float64(s.now)/1000, e.kind)
-	if e.kind == evFunc {
+	switch {
+	case e.kind == evFunc:
 		line += " " + e.label
-	} else {
+	case node >= 0:
 		line += fmt.Sprintf(" n%d", node+1)
+	default:
+		line += fmt.Sprintf(" c%d", e.client)
+	}
+	if e.creq != nil {
+		line += fmt.Sprintf(" c%d attempt %d seq %d %v %q", e.creq.client, e.creq.attempt, e.creq.req.Seq, e.creq.req.Op.Kind, e.creq.req.Op.Key)
+	}
+	if e.cresp != nil {
+		line += fmt.Sprintf(" attempt %d status %d", e.cresp.attempt, e.cresp.resp.Status)
 	}
 	if m != nil {
 		line += fmt.Sprintf(" %s %d->%d t%d", m.Type, m.From, m.To, m.Term)
 	}
 	if node >= 0 && s.nodes[node].alive {
-		line += fmt.Sprintf(" | %s t%d lead=%d commit=%d last=%d applied=%d", st.Role, st.Term, st.Lead, st.Commit, st.LastIndex, s.nodes[node].sm.applied)
+		line += fmt.Sprintf(" | %s t%d lead=%d commit=%d last=%d applied=%d", st.Role, st.Term, st.Lead, st.Commit, st.LastIndex, s.nodes[node].applied)
 	}
 	fmt.Fprintln(s.trace, line)
 }

@@ -9,6 +9,10 @@ const (
 	evDeliver
 	evSyncComplete
 	evFunc
+	evClientStart // a client starts its next operation
+	evClientReq   // a client request reaches a server
+	evClientResp  // a server's reply reaches a client
+	evClientTimer // a client's timer fires
 )
 
 // String returns the event kind's trace name.
@@ -22,6 +26,14 @@ func (k eventKind) String() string {
 		return "sync"
 	case evFunc:
 		return "func"
+	case evClientStart:
+		return "cstart"
+	case evClientReq:
+		return "creq"
+	case evClientResp:
+		return "cresp"
+	case evClientTimer:
+		return "ctimer"
 	default:
 		return "?"
 	}
@@ -33,11 +45,15 @@ type event struct {
 	at          int64
 	seq         uint64
 	kind        eventKind
-	node        int    // target node position (tick, deliver, sync)
+	node        int    // target node position (tick, deliver, sync, creq)
 	incarnation uint64 // the target's incarnation when scheduled
 	msg         raft.Message
 	fn          func()
 	label       string // for evFunc traces
+	client      int    // client position (cstart, cresp, ctimer)
+	timer       uint64 // ctimer
+	creq        *clientReq
+	cresp       *clientResp
 }
 
 func (e *event) less(o *event) bool {

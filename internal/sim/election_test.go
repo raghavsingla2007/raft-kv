@@ -154,11 +154,12 @@ func TestSim_MessagesLeaveOnlyAfterSyncCompletes(t *testing.T) {
 }
 
 // TestDeterminism: the same seed run twice gives the same trace hash, for
-// 20 seeds x 2 profiles (docs/PLAN.md §7.2), in two scenarios: elections
+// 20 seeds x 2 profiles (docs/PLAN.md §7.2), in three scenarios: elections
 // under an isolate-leader partition and a heal, and the crash/restart
 // scenario (replication with steady proposals, crashes in both modes,
-// restarts, settle). The trace hash covers every event, every node's
-// resulting state and its state-machine hash.
+// restarts, settle) without and with simulated clients. The trace hash
+// covers every event (client events included), every node's resulting
+// state and its KV state hash.
 func TestDeterminism(t *testing.T) {
 	scenarios := []struct {
 		name string
@@ -175,7 +176,8 @@ func TestDeterminism(t *testing.T) {
 				t.Fatalf("%s: %v", s.ReproArgs(), err)
 			}
 		}},
-		{"crash-restart", func(t *testing.T, s *Sim) { runCrashRestart(t, s) }},
+		{"crash-restart", func(t *testing.T, s *Sim) { runCrashRestart(t, s, nil) }},
+		{"crash-restart-clients", func(t *testing.T, s *Sim) { runCrashRestart(t, s, &crashWorkload) }},
 	}
 	for _, sc := range scenarios {
 		for _, profile := range []string{"calm", "lossy"} {

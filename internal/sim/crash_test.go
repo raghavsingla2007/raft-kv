@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/raghavsingla2007/raft-kv/internal/kv"
 	"github.com/raghavsingla2007/raft-kv/internal/raft"
 	"github.com/raghavsingla2007/raft-kv/internal/storage"
 )
@@ -24,6 +25,9 @@ type crashStats struct {
 	// lostToOlder counts lost proposals whose index ended up holding an
 	// entry of an older term.
 	lostToOlder int
+	// Client operations recorded in the history: completed OK, and
+	// unknown (writes kept with Return = Infinity, Gets dropped).
+	clientOK, clientUnknown int
 }
 
 func (a *crashStats) add(b crashStats) {
@@ -37,6 +41,8 @@ func (a *crashStats) add(b crashStats) {
 	a.applied += b.applied
 	a.lost += b.lost
 	a.lostToOlder += b.lostToOlder
+	a.clientOK += b.clientOK
+	a.clientUnknown += b.clientUnknown
 }
 
 // Phases of a crash/restart scenario, in virtual time.
@@ -45,6 +51,27 @@ const (
 	crashChaosEnd   = 6 * second
 	crashSettle     = 20 * second
 )
+
+// rawClientID is the session of the crash scenario's raw proposals, which
+// bypass the client state machine.
+const rawClientID = 1
+
+// rawCommand is the k-th raw proposal of the crash scenario: a valid KV
+// command, so replicas build real KV state from them.
+func rawCommand(k int) []byte {
+	return kv.Command{ClientID: rawClientID, Seq: uint64(k) + 1, Op: kv.OpPut,
+		Key: fmt.Sprintf("raw%d", k%8), Value: []byte(fmt.Sprintf("cmd-%d", k))}.Encode()
+}
+
+// crashWorkload is the simulated-client workload run alongside the crash
+// scenario's raw proposals.
+var crashWorkload = Workload{
+	Clients: 5, Keys: 10,
+	Start: second / 2, Stop: crashChaosEnd,
+	ThinkMin: 0, ThinkMax: 10_000,
+	GetPercent: 40, DeletePercent: 10,
+	OpTimeout: 5 * second,
+}
 
 // runCrashRestart runs one crash/restart scenario (docs/PLAN.md §7.3, task
 // 2.6). During the chaos phase a test driver proposes a raw command to the
@@ -57,9 +84,20 @@ const (
 // applied by all nodes at the (index, term) its leader returned or was
 // overwritten after its leader was deposed. Every invariant is checked
 // after every step throughout, and replica convergence at the end.
-func runCrashRestart(t *testing.T, s *Sim) crashStats {
+//
+// With a non-nil workload, simulated clients run alongside the raw
+// proposals (docs/PLAN.md §7.2), and settling also waits for every client
+// to finish its last operation. Without one, the run draws exactly the
+// random values it drew before clients existed, so regression seeds of the
+// raw scenario keep replaying the same run.
+func runCrashRestart(t *testing.T, s *Sim, w *Workload) crashStats {
 	t.Helper()
 	st := crashStats{runs: 1}
+	if w != nil {
+		if err := s.AddClients(*w); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var accepted []proposal
 	down := make(map[raft.ID]bool)
 	nDown := 0 // down or about to be crashed
@@ -74,7 +112,7 @@ func runCrashRestart(t *testing.T, s *Sim) crashStats {
 			if !ok {
 				return
 			}
-			data := fmt.Sprintf("cmd-%d", k)
+			data := string(rawCommand(k))
 			if idx, term, err := s.Propose(lead, []byte(data)); err == nil {
 				accepted = append(accepted, proposal{idx, term, data})
 			}
@@ -175,7 +213,7 @@ func runCrashRestart(t *testing.T, s *Sim) crashStats {
 				return false
 			}
 		}
-		return true
+		return s.ClientsIdle()
 	})
 	if err != nil {
 		t.Fatalf("%s: settle phase: %v", s.ReproArgs(), err)
@@ -226,23 +264,35 @@ func runCrashRestart(t *testing.T, s *Sim) crashStats {
 	if st.applied == 0 {
 		t.Fatalf("%s: no progress: none of %d accepted proposals was applied", s.ReproArgs(), len(accepted))
 	}
+	if w != nil {
+		for _, op := range s.History() {
+			if op.Unknown {
+				st.clientUnknown++
+			} else {
+				st.clientOK++
+			}
+		}
+		if st.clientOK == 0 {
+			t.Fatalf("%s: no client operation completed", s.ReproArgs())
+		}
+	}
 	return st
 }
 
-// TestCrashRestart_Scenarios runs the crash/restart scenario over 200 seeds
-// for each of the calm and lossy profiles.
+// TestCrashRestart_Scenarios runs the crash/restart scenario, with simulated
+// clients, over 200 seeds for each of the calm and lossy profiles.
 func TestCrashRestart_Scenarios(t *testing.T) {
 	for _, profile := range []string{"calm", "lossy"} {
 		t.Run(profile, func(t *testing.T) {
 			t.Parallel()
 			var total crashStats
 			for seed := uint64(1); seed <= 200; seed++ {
-				total.add(runCrashRestart(t, newSim(t, seed, profile)))
+				total.add(runCrashRestart(t, newSim(t, seed, profile), &crashWorkload))
 			}
-			t.Logf("%s: %d runs; crashes LoseUnsynced %d (%d between Save and sync), KeepPrefix %d (%d between Save and sync); restarts %d; proposals accepted %d, applied %d, lost after deposition %d (%d replaced by an older-term entry)",
+			t.Logf("%s: %d runs; crashes LoseUnsynced %d (%d between Save and sync), KeepPrefix %d (%d between Save and sync); restarts %d; proposals accepted %d, applied %d, lost after deposition %d (%d replaced by an older-term entry); client ops OK %d, unknown writes %d",
 				profile, total.runs, total.crashes[storage.CrashLoseUnsynced], total.inWindow[storage.CrashLoseUnsynced],
 				total.crashes[storage.CrashKeepPrefix], total.inWindow[storage.CrashKeepPrefix], total.restarts,
-				total.accepted, total.applied, total.lost, total.lostToOlder)
+				total.accepted, total.applied, total.lost, total.lostToOlder, total.clientOK, total.clientUnknown)
 			// Coverage: both modes crash inside the Save-to-sync window.
 			for m, n := range total.inWindow {
 				if n < 100 {
@@ -268,7 +318,7 @@ func TestRegression_LostProposalReplacedByOlderTermEntry(t *testing.T) {
 	if f.kind != seedKindOracle {
 		t.Fatalf("kind = %s, want %s: the bug was in the scenario's oracle", f.kind, seedKindOracle)
 	}
-	st := runCrashRestart(t, newSim(t, f.seed, f.profile))
+	st := runCrashRestart(t, newSim(t, f.seed, f.profile), nil)
 	t.Logf("seed %d profile %s: %d lost proposals, %d replaced by an older-term entry", f.seed, f.profile, st.lost, st.lostToOlder)
 	if st.lostToOlder == 0 {
 		t.Fatalf("seed %d profile %s no longer produces a lost proposal replaced by an older-term entry: re-pin the seed (the run changed)", f.seed, f.profile)
@@ -395,7 +445,7 @@ func TestSim_CrashAndRestart(t *testing.T) {
 	}
 	lead := waitLeader(t, s, 10*second, nil)
 	for i := range 20 {
-		if _, _, err := s.Propose(lead, []byte{byte(i)}); err != nil {
+		if _, _, err := s.Propose(lead, rawCommand(i)); err != nil {
 			t.Fatal(err)
 		}
 	}

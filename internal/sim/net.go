@@ -56,6 +56,15 @@ func (n *Net) plan(r *rand.Rand, from, to int) []int64 {
 	if !n.up[from][to] {
 		return nil
 	}
+	return n.planClient(r)
+}
+
+// planClient decides the fate of one message between a client and a
+// server, like plan: the weather (delay, loss, duplication) applies, but
+// the link matrix does not, so a partition never cuts a client off. A
+// client keeps reaching a deposed leader that a partition isolated from
+// its peers, as a client on the same side of a real partition would.
+func (n *Net) planClient(r *rand.Rand) []int64 {
 	w := n.weather
 	if w.LossPercent > 0 && r.IntN(100) < w.LossPercent {
 		return nil

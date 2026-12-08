@@ -1,0 +1,352 @@
+package transport
+
+import (
+	"context"
+	"errors"
+	"io"
+	"math/rand/v2"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/raghavsingla2007/raft-kv/internal/raft"
+	pb "github.com/raghavsingla2007/raft-kv/proto/raftkv/v1"
+)
+
+// Defaults for Config fields left at zero.
+const (
+	DefaultQueueSize  = 1024
+	DefaultBackoffMin = 10 * time.Millisecond
+	DefaultBackoffMax = time.Second
+	// DefaultMaxBatchBytes bounds the encoded size of one MessageBatch (a
+	// single larger message still goes alone).
+	DefaultMaxBatchBytes = 4 << 20
+	// MaxMessageBytes is the largest gRPC message the transport sends or
+	// accepts.
+	MaxMessageBytes = 64 << 20
+)
+
+// Config configures a Transport.
+type Config struct {
+	// ID is this node's ID.
+	ID raft.ID
+	// Peers maps every other node's ID to its gRPC address (host:port).
+	Peers map[raft.ID]string
+	// QueueSize bounds each peer's send queue; a message that finds it
+	// full is dropped (Raft tolerates message loss).
+	QueueSize int
+	// BackoffMin and BackoffMax bound the reconnect backoff.
+	BackoffMin, BackoffMax time.Duration
+	// MaxBatchBytes bounds one batch on the wire.
+	MaxBatchBytes int
+	// Logf, if non-nil, receives connection errors.
+	Logf func(format string, args ...any)
+}
+
+// PeerStats counts one peer's traffic.
+type PeerStats struct {
+	// Sent counts messages written to the peer's stream.
+	Sent uint64
+	// Dropped counts messages dropped: the queue was full, or they were
+	// queued when the stream failed.
+	Dropped uint64
+	// Failures counts failed stream opens and sends (each followed by a
+	// backoff and a reconnect).
+	Failures uint64
+}
+
+// Transport sends Raft messages to peers and receives them from peers.
+//
+// Sending never blocks the caller: Send puts each message on its peer's
+// bounded queue, or drops it when the queue is full. One goroutine per
+// peer drains the queue into a long-lived gRPC client stream (one stream
+// per peer, docs/PLAN.md §5.6), reconnecting with exponential backoff and
+// jitter when the stream fails; messages queued at that moment are
+// dropped, since they are stale by the time the peer is reachable.
+type Transport struct {
+	cfg   Config
+	peers map[raft.ID]*peer
+	ctx   context.Context
+	stop  context.CancelFunc
+	wg    sync.WaitGroup
+}
+
+type peer struct {
+	id    raft.ID
+	addr  string
+	queue chan raft.Message
+	stats struct{ sent, dropped, failures atomic.Uint64 }
+}
+
+// New starts a Transport and its sender goroutines. Connections are made
+// lazily and retried forever until Close.
+func New(cfg Config) (*Transport, error) {
+	if cfg.ID == raft.None {
+		return nil, errors.New("transport: ID must not be None")
+	}
+	if cfg.QueueSize <= 0 {
+		cfg.QueueSize = DefaultQueueSize
+	}
+	if cfg.BackoffMin <= 0 {
+		cfg.BackoffMin = DefaultBackoffMin
+	}
+	if cfg.BackoffMax < cfg.BackoffMin {
+		cfg.BackoffMax = max(DefaultBackoffMax, cfg.BackoffMin)
+	}
+	if cfg.MaxBatchBytes <= 0 {
+		cfg.MaxBatchBytes = DefaultMaxBatchBytes
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	t := &Transport{cfg: cfg, peers: make(map[raft.ID]*peer), ctx: ctx, stop: stop}
+	ids := make([]raft.ID, 0, len(cfg.Peers))
+	for id := range cfg.Peers {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		if id == cfg.ID || id == raft.None {
+			stop()
+			return nil, errors.New("transport: Peers must not contain this node or None")
+		}
+		p := &peer{id: id, addr: cfg.Peers[id], queue: make(chan raft.Message, cfg.QueueSize)}
+		t.peers[id] = p
+		t.wg.Add(1)
+		go func() {
+			defer t.wg.Done()
+			t.runPeer(p)
+		}()
+	}
+	return t, nil
+}
+
+// Send queues msgs for their recipients without blocking. A message to an
+// unknown peer, or one that finds its peer's queue full, is dropped.
+func (t *Transport) Send(msgs []raft.Message) {
+	for _, m := range msgs {
+		p, ok := t.peers[m.To]
+		if !ok {
+			continue
+		}
+		select {
+		case p.queue <- m:
+		default:
+			p.stats.dropped.Add(1)
+		}
+	}
+}
+
+// Stats returns the traffic counters of peer id.
+func (t *Transport) Stats(id raft.ID) PeerStats {
+	p, ok := t.peers[id]
+	if !ok {
+		return PeerStats{}
+	}
+	return PeerStats{Sent: p.stats.sent.Load(), Dropped: p.stats.dropped.Load(), Failures: p.stats.failures.Load()}
+}
+
+// Close stops the sender goroutines and closes their connections.
+func (t *Transport) Close() {
+	t.stop()
+	t.wg.Wait()
+}
+
+// runPeer is peer p's sender goroutine.
+func (t *Transport) runPeer(p *peer) {
+	conn, err := grpc.NewClient(p.addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(MaxMessageBytes)),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 10 * time.Second, Timeout: 5 * time.Second}),
+	)
+	if err != nil {
+		// Only a malformed target fails here; nothing can be sent.
+		t.logf("transport: peer %d at %q: %v", p.id, p.addr, err)
+		for {
+			select {
+			case <-p.queue:
+				p.stats.dropped.Add(1)
+			case <-t.ctx.Done():
+				return
+			}
+		}
+	}
+	defer conn.Close()
+	client := pb.NewRaftClient(conn)
+	rng := rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), uint64(p.id)))
+	backoff := t.cfg.BackoffMin
+	for t.ctx.Err() == nil {
+		err := t.stream(client, p)
+		if t.ctx.Err() != nil {
+			return
+		}
+		p.stats.failures.Add(1)
+		t.logf("transport: peer %d at %s: %v; reconnecting in about %v", p.id, p.addr, err, backoff)
+		// Equal jitter: wait in [backoff/2, backoff].
+		wait := backoff/2 + time.Duration(rng.Int64N(int64(backoff/2)+1))
+		select {
+		case <-time.After(wait):
+		case <-t.ctx.Done():
+			return
+		}
+		backoff = min(2*backoff, t.cfg.BackoffMax)
+		// What queued up while the peer was unreachable is stale.
+		for drained := false; !drained; {
+			select {
+			case <-p.queue:
+				p.stats.dropped.Add(1)
+			default:
+				drained = true
+			}
+		}
+	}
+}
+
+// stream opens one stream to p and sends batches until it fails or the
+// transport closes. It returns the error that ended the stream.
+func (t *Transport) stream(client pb.RaftClient, p *peer) error {
+	ctx, cancel := context.WithCancel(t.ctx)
+	defer cancel()
+	// Wait for the first message before opening the stream, so an idle
+	// peer costs nothing.
+	var first raft.Message
+	select {
+	case first = <-p.queue:
+	case <-t.ctx.Done():
+		return t.ctx.Err()
+	}
+	s, err := client.Stream(ctx)
+	if err != nil {
+		p.stats.dropped.Add(1)
+		return err
+	}
+	pending := []raft.Message{first}
+	for {
+		batch, n, rest := t.batch(pending, p)
+		if err := s.Send(batch); err != nil {
+			p.stats.dropped.Add(uint64(n + len(rest)))
+			if errors.Is(err, io.EOF) {
+				// The server ended the stream; its status says why.
+				_, err = s.CloseAndRecv()
+			}
+			return err
+		}
+		p.stats.sent.Add(uint64(n))
+		if len(rest) > 0 {
+			pending = rest
+			continue
+		}
+		select {
+		case m := <-p.queue:
+			pending = append(pending[:0], m)
+		case <-t.ctx.Done():
+			_, _ = s.CloseAndRecv()
+			return t.ctx.Err()
+		}
+	}
+}
+
+// batch builds one MessageBatch from pending plus whatever else is queued
+// for p right now, in order, up to MaxBatchBytes (a single larger message
+// goes alone). It returns the batch, the number of messages in it, and the
+// messages that did not fit, which open the next batch. A message that
+// cannot be encoded is dropped.
+func (t *Transport) batch(pending []raft.Message, p *peer) (*pb.MessageBatch, int, []raft.Message) {
+	b := &pb.MessageBatch{}
+	size := 0
+	var rest []raft.Message
+	add := func(m raft.Message) {
+		if len(rest) > 0 {
+			rest = append(rest, m)
+			return
+		}
+		pm, err := ToProto(m)
+		if err != nil {
+			p.stats.dropped.Add(1)
+			t.logf("transport: dropping message to %d: %v", p.id, err)
+			return
+		}
+		sz := proto.Size(pm)
+		if len(b.Messages) > 0 && size+sz > t.cfg.MaxBatchBytes {
+			rest = append(rest, m)
+			return
+		}
+		b.Messages = append(b.Messages, pm)
+		size += sz
+	}
+	for _, m := range pending {
+		add(m)
+	}
+	for len(rest) == 0 {
+		select {
+		case m := <-p.queue:
+			add(m)
+		default:
+			return b, len(b.Messages), rest
+		}
+	}
+	return b, len(b.Messages), rest
+}
+
+func (t *Transport) logf(format string, args ...any) {
+	if t.cfg.Logf != nil {
+		t.cfg.Logf(format, args...)
+	}
+}
+
+// Deliver hands one received message to the node. It may block (the
+// node's inbox is full) until ctx is done.
+type Deliver func(ctx context.Context, m raft.Message) error
+
+// Server is the receiving side: the Raft gRPC service. Each peer's stream
+// is served by its own gRPC goroutine, which converts every message and
+// hands it to deliver in the order received.
+type Server struct {
+	pb.UnimplementedRaftServer
+	deliver Deliver
+	logf    func(format string, args ...any)
+}
+
+// NewServer returns the Raft service delivering to deliver.
+func NewServer(deliver Deliver, logf func(format string, args ...any)) *Server {
+	return &Server{deliver: deliver, logf: logf}
+}
+
+// Register registers the service on g.
+func (s *Server) Register(g *grpc.Server) { pb.RegisterRaftServer(g, s) }
+
+// ServerOptions are the gRPC server options the transport needs (message
+// size limit).
+func ServerOptions() []grpc.ServerOption {
+	return []grpc.ServerOption{grpc.MaxRecvMsgSize(MaxMessageBytes)}
+}
+
+// Stream implements pb.RaftServer.
+func (s *Server) Stream(stream grpc.ClientStreamingServer[pb.MessageBatch, pb.StreamAck]) error {
+	ctx := stream.Context()
+	for {
+		b, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return stream.SendAndClose(&pb.StreamAck{})
+		}
+		if err != nil {
+			return err
+		}
+		for _, pm := range b.GetMessages() {
+			m, err := FromProto(pm)
+			if err != nil {
+				if s.logf != nil {
+					s.logf("transport: dropping a received message: %v", err)
+				}
+				continue
+			}
+			if err := s.deliver(ctx, m); err != nil {
+				return err
+			}
+		}
+	}
+}

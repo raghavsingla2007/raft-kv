@@ -287,3 +287,49 @@ func TestCrashMode_String(t *testing.T) {
 		t.Fatal("unexpected CrashMode names")
 	}
 }
+
+// TestMemStorage_DurableTermSeesOnlySyncedEntries: after a truncate-and-
+// replace is saved but not synced, the durable log has the same length but
+// still holds the old entry at the replaced index.
+func TestMemStorage_DurableTermSeesOnlySyncedEntries(t *testing.T) {
+	s := NewMemStorage()
+	mustSave(t, s, hs(1, 1), 0, ents(1, 1, 2))
+	mustSync(t, s)
+	mustSave(t, s, hs(2, 0), 2, ents(2, 2, 2))
+	tests := []struct {
+		index uint64
+		term  uint64
+		ok    bool
+	}{{0, 0, true}, {1, 1, true}, {2, 1, true}, {3, 0, false}}
+	check := func(stage string, want func(i uint64) (uint64, bool)) {
+		for _, tt := range tests {
+			wt, wok := want(tt.index)
+			if got, ok := s.DurableTerm(tt.index); got != wt || ok != wok {
+				t.Fatalf("%s: DurableTerm(%d) = %d, %v; want %d, %v", stage, tt.index, got, ok, wt, wok)
+			}
+		}
+	}
+	check("before sync", func(i uint64) (uint64, bool) {
+		for _, tt := range tests {
+			if tt.index == i {
+				return tt.term, tt.ok
+			}
+		}
+		return 0, false
+	})
+	if s.DurableLastIndex() != 2 {
+		t.Fatalf("durable last index %d, want 2 (same length as after the replace)", s.DurableLastIndex())
+	}
+	mustSync(t, s)
+	check("after sync", func(i uint64) (uint64, bool) {
+		switch i {
+		case 0:
+			return 0, true
+		case 1:
+			return 1, true
+		case 2:
+			return 2, true
+		}
+		return 0, false
+	})
+}

@@ -228,3 +228,16 @@ func (s *MemStorage) DurableHardState() raft.HardState { return s.durable.hs }
 
 // DurableLastIndex returns the last durable log index.
 func (s *MemStorage) DurableLastIndex() uint64 { return s.durable.lastIndex() }
+
+// DurableTerm returns the term of the durable entry at index i. ok is false
+// if the durable log has no entry at i. Index 0 (the empty prefix) has term
+// 0, as in the Raft log.
+func (s *MemStorage) DurableTerm(i uint64) (term uint64, ok bool) {
+	if i == 0 {
+		return 0, true
+	}
+	if i > s.durable.lastIndex() {
+		return 0, false
+	}
+	return s.durable.entries[i-1].Term, true
+}

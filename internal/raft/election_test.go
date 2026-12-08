@@ -100,7 +100,7 @@ func (nw *network) settle() {
 				rd := n.Ready()
 				nw.durable[id].persist(rd)
 				for _, m := range rd.Messages {
-					if err := nw.durable[id].covers(m); err != nil {
+					if err := nw.durable[id].covers(m, n.log.term); err != nil {
 						nw.t.Fatal(err)
 					}
 					nw.checked++

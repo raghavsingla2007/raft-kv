@@ -25,14 +25,31 @@ func (d *durableState) persist(rd Ready) {
 	d.ents = append(d.ents, rd.Entries...)
 }
 
+// termAt returns the term of the durable entry at index i (0 for i = 0).
+func (d *durableState) termAt(i uint64) (uint64, bool) {
+	if i == 0 {
+		return 0, true
+	}
+	if i > uint64(len(d.ents)) {
+		return 0, false
+	}
+	return d.ents[i-1].Term, true
+}
+
 // covers reports whether m may leave given what is durable (§4.5 of the
 // plan, persistence rules 1 and 2): its term is durable (P2); a vote request
-// or granted vote is durable (P1); appended or acknowledged entries are
-// durable. A higher durable term covers everything of older terms.
-func (d *durableState) covers(m Message) error {
+// or granted vote is durable (P1); and the log positions m announces, sends
+// or acknowledges are durable with the same term, not just the same length
+// (a follower that truncates at i and writes a new entry at i keeps its
+// length). logTerm is the sender's log right after the Ready was taken; it
+// gives the term of the entry a success reply acknowledges. A higher
+// durable term covers everything of older terms, and a durable entry of
+// the vote's own term ends a candidacy (the term has a leader).
+func (d *durableState) covers(m Message, logTerm func(uint64) (uint64, bool)) error {
 	fail := func(why string) error {
 		return fmt.Errorf("%v %d->%d term %d sent with durable %+v, last index %d: %s", m.Type, m.From, m.To, m.Term, d.hs, len(d.ents), why)
 	}
+	at := func(i, term uint64) bool { got, ok := d.termAt(i); return ok && got == term }
 	switch {
 	case d.hs.Term < m.Term:
 		return fail("term not durable (P2)")
@@ -40,18 +57,34 @@ func (d *durableState) covers(m Message) error {
 		return nil
 	case m.Type == MsgVote && d.hs.Vote != m.From:
 		return fail("self-vote not durable (P1)")
+	case m.Type == MsgVote && len(d.ents) > 0 && d.ents[len(d.ents)-1].Term == m.Term:
+		return nil // candidacy over
+	case m.Type == MsgVote && !at(m.LastLogIndex, m.LastLogTerm):
+		return fail("announced last log position not durable")
 	case m.Type == MsgVoteResp && m.VoteGranted && d.hs.Vote != m.To:
 		return fail("granted vote not durable (P1)")
-	case m.Type == MsgApp && uint64(len(d.ents)) < m.PrevLogIndex+uint64(len(m.Entries)):
-		return fail("sent entries not durable")
-	case m.Type == MsgAppResp && m.Success && uint64(len(d.ents)) < m.MatchIndex:
-		return fail("acknowledged entries not durable")
+	case m.Type == MsgApp:
+		if !at(m.PrevLogIndex, m.PrevLogTerm) {
+			return fail("prevLog position not durable")
+		}
+		for _, e := range m.Entries {
+			if !at(e.Index, e.Term) {
+				return fail("sent entries not durable")
+			}
+		}
+	case m.Type == MsgAppResp && m.Success:
+		want, ok := logTerm(m.MatchIndex)
+		if !ok || !at(m.MatchIndex, want) {
+			return fail("acknowledged entries not durable")
+		}
 	}
 	return nil
 }
 
 func TestPersist_DurableStateCoversCatchesViolations(t *testing.T) {
-	d := &durableState{hs: HardState{Term: 3, Vote: 2}, ents: logOf(1, 1, 3)}
+	d := &durableState{hs: HardState{Term: 3, Vote: 2}, ents: logOf(1, 1, 2)}
+	// The sender's in-memory log: entry 3 was replaced in term 3.
+	mem := func(i uint64) (uint64, bool) { return []uint64{0, 1, 1, 3, 3}[i], i <= 4 }
 	tests := []struct {
 		name string
 		m    Message
@@ -60,15 +93,18 @@ func TestPersist_DurableStateCoversCatchesViolations(t *testing.T) {
 		{"term not durable", Message{Type: MsgApp, From: 1, Term: 4}, false},
 		{"self-vote not durable", Message{Type: MsgVote, From: 1, Term: 3}, false},
 		{"grant not durable", Message{Type: MsgVoteResp, From: 1, To: 3, Term: 3, VoteGranted: true}, false},
-		{"entries not durable", Message{Type: MsgApp, From: 1, Term: 3, PrevLogIndex: 3, Entries: []Entry{{Index: 4, Term: 3}}}, false},
+		{"entries not durable", Message{Type: MsgApp, From: 1, Term: 3, PrevLogIndex: 3, PrevLogTerm: 2, Entries: []Entry{{Index: 4, Term: 3}}}, false},
 		{"ack not durable", Message{Type: MsgAppResp, From: 1, Term: 3, Success: true, MatchIndex: 4}, false},
+		{"ack of a replaced entry at the same length", Message{Type: MsgAppResp, From: 1, Term: 3, Success: true, MatchIndex: 3}, false},
+		{"vote request announcing a position not durable", Message{Type: MsgVote, From: 2, Term: 3, LastLogIndex: 3, LastLogTerm: 1}, false},
+		{"vote request announcing the durable position", Message{Type: MsgVote, From: 2, Term: 3, LastLogIndex: 3, LastLogTerm: 2}, true},
 		{"grant durable", Message{Type: MsgVoteResp, From: 1, To: 2, Term: 3, VoteGranted: true}, true},
-		{"ack durable", Message{Type: MsgAppResp, From: 1, Term: 3, Success: true, MatchIndex: 3}, true},
+		{"ack durable", Message{Type: MsgAppResp, From: 1, Term: 3, Success: true, MatchIndex: 2}, true},
 		{"older term covered", Message{Type: MsgVote, From: 1, Term: 2}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if err := d.covers(tt.m); (err == nil) != tt.ok {
+			if err := d.covers(tt.m, mem); (err == nil) != tt.ok {
 				t.Fatalf("covers = %v, want ok=%v", err, tt.ok)
 			}
 		})
@@ -93,7 +129,7 @@ func cycle(t *testing.T, n *Node, d *durableState) []Message {
 	rd := n.Ready()
 	d.persist(rd)
 	for _, m := range rd.Messages {
-		if err := d.covers(m); err != nil {
+		if err := d.covers(m, n.log.term); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -182,7 +218,7 @@ func TestPersist_TermIsDurableBeforeMessagesCarryIt(t *testing.T) {
 			// Crash after it is durable: the term survives.
 			d.persist(rd)
 			for _, m := range rd.Messages {
-				if err := d.covers(m); err != nil {
+				if err := d.covers(m, n.log.term); err != nil {
 					t.Fatal(err)
 				}
 			}

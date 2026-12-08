@@ -43,6 +43,9 @@ type simNode struct {
 	incarnation uint64
 	// pending is the outstanding Ready, waiting for its sync-complete event.
 	pending *raft.Ready
+	// out holds pending's messages still to be sent, with the log state
+	// they depend on.
+	out []outMsg
 	// tickMicros is this node's tick interval, including clock skew.
 	tickMicros int64
 	// sm is the stand-in state machine; volatile, rebuilt after a restart.
@@ -87,6 +90,7 @@ type Sim struct {
 	net   *Net
 
 	inv     *invariants.Checker
+	persist *persistChecker
 	onSend  func(now int64, m raft.Message)
 	onApply func(now int64, id raft.ID, ents []raft.Entry)
 
@@ -101,6 +105,13 @@ type Sim struct {
 	// its sync completion, breaking the driver contract on purpose. Only
 	// tests set it, to show that the contract check catches the bug (P20).
 	unsafeReleaseAtSave bool
+	// unsafeReleaseAckOnReplace sends, at Save instead of at its sync
+	// completion, the successful MsgAppResps of a Ready that truncates and
+	// appends whose MatchIndex reaches into the replaced range, and keeps
+	// every other message waiting. The acknowledged index may already be in
+	// the durable log (holding the replaced entry's term), so only a check
+	// by (index, term) catches it. Only tests set it.
+	unsafeReleaseAckOnReplace bool
 }
 
 // New builds a cluster of prof.Nodes nodes with IDs 1..n and schedules their
@@ -118,6 +129,7 @@ func New(cfg Config) (*Sim, error) {
 		trace:   cfg.Trace,
 		onSend:  cfg.OnSend,
 		onApply: cfg.OnApply,
+		persist: newPersistChecker(),
 	}
 	s.seedLn = fmt.Sprintf("seed=%d profile=%s/v%d", cfg.Seed, p.Name, p.Version)
 	for i := range p.Nodes {
@@ -167,6 +179,7 @@ func (s *Sim) start(i int) error {
 	nd.alive = true
 	nd.incarnation++
 	nd.pending = nil
+	nd.out = nil
 	nd.sm.reset()
 	s.schedule(&event{at: s.now + uniform(s.rng, 0, nd.tickMicros-1), kind: evTick, node: i, incarnation: nd.incarnation})
 	return nil
@@ -260,6 +273,7 @@ func (s *Sim) Crash(id raft.ID, mode storage.CrashMode) (storage.CrashReport, er
 	rep := nd.st.Crash(mode, s.rng)
 	nd.alive = false
 	nd.pending = nil
+	nd.out = nil
 	nd.incarnation++
 	return rep, nil
 }
@@ -451,6 +465,7 @@ func (s *Sim) pump(i int) {
 	}
 	rd := nd.rn.Ready()
 	nd.pending = &rd
+	nd.out = outMessages(nd.rn, rd)
 	var lat int64
 	if rd.MustPersist() {
 		if err := nd.st.Save(rd.HardState, rd.TruncateFrom, rd.Entries, rd.Snapshot); err != nil {
@@ -462,12 +477,18 @@ func (s *Sim) pump(i int) {
 			return
 		}
 		lat = s.prof.Disk.draw(s.rng)
-		if s.unsafeReleaseAtSave {
-			for _, m := range rd.Messages {
-				s.send(m)
+		replace := rd.TruncateFrom != 0 && len(rd.Entries) > 0
+		var keep []outMsg
+		for _, o := range nd.out {
+			early := s.unsafeReleaseAtSave ||
+				(s.unsafeReleaseAckOnReplace && replace && o.m.Type == raft.MsgAppResp && o.m.Success && o.m.MatchIndex >= rd.TruncateFrom)
+			if early {
+				s.send(o)
+			} else {
+				keep = append(keep, o)
 			}
-			nd.pending.Messages = nil
 		}
+		nd.out = keep
 	}
 	s.schedule(&event{at: s.now + lat, kind: evSyncComplete, node: i, incarnation: nd.incarnation})
 }
@@ -481,7 +502,8 @@ func (s *Sim) syncComplete(e *event) {
 		return // the node crashed after Save: the Ready never completes
 	}
 	rd := *nd.pending
-	nd.pending = nil
+	out := nd.out
+	nd.pending, nd.out = nil, nil
 	if rd.MustPersist() {
 		if err := nd.st.CompleteSync(); err != nil {
 			s.fail(fmt.Errorf("node %d: %w", nd.id, err))
@@ -489,8 +511,8 @@ func (s *Sim) syncComplete(e *event) {
 		}
 	}
 	s.record(e, e.node, nil)
-	for _, m := range rd.Messages {
-		s.send(m)
+	for _, o := range out {
+		s.send(o)
 	}
 	if len(rd.CommittedEntries) > 0 {
 		if err := s.inv.OnApply(s.now, nd.id, rd.CommittedEntries); err != nil {
@@ -518,7 +540,8 @@ func (s *Sim) check(i int) {
 }
 
 // send hands a released message to SimNet.
-func (s *Sim) send(m raft.Message) {
+func (s *Sim) send(o outMsg) {
+	m := o.m
 	from, to := int(m.From)-1, int(m.To)-1
 	if from < 0 || from >= len(s.nodes) || to < 0 || to >= len(s.nodes) {
 		s.fail(fmt.Errorf("message %v from %d to unknown node %d", m.Type, m.From, m.To))
@@ -526,7 +549,7 @@ func (s *Sim) send(m raft.Message) {
 	}
 	// The driver contract (docs/PLAN.md §4.2, P20): nothing leaves before
 	// the persistence it depends on has completed.
-	if err := checkDurableBeforeSend(s.nodes[from].st, m); err != nil {
+	if err := s.persist.check(s.nodes[from].st, m, o.matchTerm); err != nil {
 		var v *invariants.Violation
 		if errors.As(err, &v) {
 			v.Time = s.now

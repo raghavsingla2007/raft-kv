@@ -21,8 +21,8 @@ raft-kv is a fault-tolerant, linearizable key-value store in Go built on Raft (O
 
 1. `test -z "$(gofmt -l .)"`: no unformatted files.
 2. `go vet ./...`
-3. Linter: `staticcheck ./...` (if approved; see PLAN.md §12).
-4. `scripts/check-core-purity.sh`: `internal/raft` imports only the stdlib allow-list and contains no goroutines, `time`, `rand`, `os`, `sync` or `select`.
+3. Linter: `staticcheck ./...` (pinned version in PLAN.md §12).
+4. Purity checker: `go run ./scripts/purity` (stdlib `go/parser` + `go/ast`, PLAN.md §4.1). `internal/raft` and `internal/client/clientsm` import only the allow-list and contain no `go` statements, `select` statements, channels, `time` or `math/rand`.
 5. `go test -race -count=1 ./...`
 6. Chaos smoke subset: `go run ./cmd/raftkv-sim -seeds 1-50 -profile smoke` (no `-race`, for speed). Any non-PASS result fails.
 
@@ -59,9 +59,9 @@ Requirements:
 
 ## Dependencies and external services
 
-- **Ask before adding any dependency**: Go module, npm package, brew tool, Docker base image, or GitHub Action beyond the official `actions/*`. PLAN.md §12 lists the candidates, all pending approval.
+- §12 items are pre-approved at pinned versions; anything else needs approval. This covers every kind of dependency: Go module, npm package, brew tool, Docker base image, or GitHub Action beyond the official `actions/*`. Record the exact pinned version in PLAN.md §12 when an item is added.
 - **Never touch production from the laptop**: no deploys, no writes to Render or any hosted service, no use of secrets. Deployment happens only through CI after Raghav pushes. Flag every manual step.
-- Don't install anything (brew, `go install`, etc.) without approval.
+- Don't install anything (brew, `go install`, etc.) that is not a pre-approved §12 item at its pinned version. Never run brew; Raghav installs brew tools (protoc, tectonic).
 
 ## Honesty rules for numbers
 
@@ -87,10 +87,11 @@ This summary is the only thing Raghav pastes to the reviewer. Use exactly these 
 
 1. **Tasks done**: `<task id> <commit message>`, one per line.
 2. **Check results per task**: one line each in the format above.
-3. **Test counts**: total tests, plus how many are new in this chunk (from `go test -json` or `go test -v | grep -c '^=== RUN'`).
+3. **Test counts**: top-level tests and subtests reported separately (from `go test -json`), each as a total plus how many are new in this chunk.
 4. **Chaos**: seeds run per profile, results per category, violations found. For each violation: root cause, fix commit and regression test name.
 5. **Numbers measured**: each value with its exact command and results file. Write "none" if nothing was measured.
 6. **Deviations from the plan**: what, why, and confirmation that PLAN.md was updated.
 7. **Risks and open questions**
 8. **Commit script replay verification**: per-commit check results and the final tree diff (must be empty).
-9. **Manual steps for Raghav**: always the last section.
+9. **Time**: elapsed vs estimate for this chunk (estimate from PLAN.md §14).
+10. **Manual steps for Raghav**: always the last section.

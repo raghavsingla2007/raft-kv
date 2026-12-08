@@ -1,6 +1,6 @@
 # raft-kv: Project Plan
 
-Status: **Chunk 0 (planning)**. This file is the source of truth for design and scope.
+Status: **Chunk 1 (plan refined after review; scaffolding, simulator skeleton, leader election)**. This file is the source of truth for design and scope.
 Any implementation change that deviates from it must update this file in the same task.
 
 References used throughout:
@@ -8,6 +8,22 @@ References used throughout:
 - **[Raft]** Ongaro & Ousterhout, *In Search of an Understandable Consensus Algorithm (Extended Version)*, 2014. Section numbers such as §5.4.2 point here. "Fig. 2" is the condensed algorithm summary, "Fig. 3" is the safety property list, "Fig. 8" is the old-term commit counterexample and "Fig. 13" is InstallSnapshot.
 - **[Thesis]** Ongaro, *Consensus: Bridging Theory and Practice*, 2014. Cited only where the paper is silent: client sessions (§6.3), ReadIndex (§6.4), persistence ordering (§10.2.1).
 - **[Porcupine]** github.com/anishathalye/porcupine, a linearizability checker for Go.
+
+### Decisions (decided after the chunk-0 review)
+
+| # | Question | Decision | Where it applies |
+|---|---|---|---|
+| D1 | Linter | **staticcheck**, installed with `go install` at a pinned version | §10, §12, `make check` |
+| D2 | Transport | **gRPC**, with the generated `*.pb.go` files **committed** (no protoc in CI) | §10, §12, chunk 5 |
+| D3 | Playground streaming | **SSE + POST** | §9.2 |
+| D4 | Playground multi-visitor model | **one shared cluster** with rate limits and auto-heal | §9.5 |
+| D5 | Porcupine timeout handling | a `LINEARIZABILITY_UNKNOWN` result **fails CI and the nightly job** | §7.4, §10 |
+| D6 | Hosting | **Render, deployed via Docker** (`deploy/Dockerfile`) | §9.6, §10 |
+| D7 | LaTeX toolchain | **tectonic** | §11, §12, chunk 9 |
+| D8 | Client identity | **random 64-bit client IDs** (no RegisterClient round-trip) | §5.2 |
+| D9 | Election timeouts | simulator `ElectionTicks = 10` (100–200 ms); real server default `ElectionTicks = 15` (150–300 ms, [Raft] §9.3); both configurable and recorded in every results file | §4.5, §8 |
+
+All §12 dependencies are approved at pinned versions; the exact version is recorded in §12 when each one is added.
 
 ---
 
@@ -70,7 +86,7 @@ flowchart LR
         GRPC["gRPC transport<br/>proto/raftkv/v1"]
     end
 
-    CLIENT["internal/client<br/>sessions, retry, redirect"]
+    CLIENT["internal/client<br/>pure retry/redirect state machine<br/>+ real and sim drivers"]
     CLI["cmd/raftkv (CLI)"]
     UI["web/ (embedded UI)<br/>SSE + POST"]
     CHECK["internal/lincheck<br/>Porcupine model"]
@@ -146,7 +162,8 @@ raft-kv/
 │   ├── kv/                  # state machine, command codec, sessions, snapshot codec
 │   ├── server/              # real driver: Ready loop, request waiters, gRPC service impl
 │   ├── transport/           # gRPC peer transport, proto <-> raft message conversion
-│   ├── client/              # client library: (clientID, seq), retry, leader redirect
+│   ├── client/              # client library: real driver (goroutines + timers) around clientsm
+│   │   └── clientsm/        # pure client state machine: (clientID, seq), retry, redirect, backoff
 │   ├── sim/                 # event queue, virtual clock, SimNet, nemesis, sim clients, histories
 │   │   └── invariants/      # Fig. 3 safety checks + apply-order + term monotonicity
 │   ├── lincheck/            # Porcupine KV model, partition by key, result classification
@@ -160,7 +177,8 @@ raft-kv/
 │   ├── Dockerfile           # multi-stage, used by compose and Render
 │   ├── docker-compose.yml   # 5-node real cluster
 │   └── kill-leader.sh       # compose failover demo
-├── scripts/                 # check.sh, check-core-purity.sh, bench.sh, failover.sh, chaos.sh
+├── scripts/                 # check.sh, bench.sh, failover.sh, chaos.sh
+│   └── purity/              # purity checker (go/parser + go/ast), run via `go run ./scripts/purity`
 ├── testdata/seeds/          # regression seeds (one file per fixed bug)
 ├── docs/
 │   ├── PLAN.md
@@ -190,7 +208,15 @@ Conventions: everything lives in `internal/`, because we make no API-stability p
 - **No I/O.** The Node returns what to persist and what to send, and the driver does it.
 - **Deterministic iteration.** Peers are a sorted `[]ID`. Per-peer progress is a slice indexed by peer position, never a map that gets ranged over.
 
-Enforced by `scripts/check-core-purity.sh` (part of `make check`). It uses `go list -deps ./internal/raft` to check that the package imports only an allow-list (`errors`, `fmt`, `slices`, `sort`, `strings`, `math`). It also greps `internal/raft` for `go `, `time.`, `rand.`, `os.`, `sync.` and `select {` outside comments.
+Enforced by the purity checker `scripts/purity/main.go` (run as `go run ./scripts/purity`, part of `make check`). It is a small Go program that uses only the standard library's `go/parser` and `go/ast`, so it sees real syntax instead of grepping text (no false hits in comments or strings, no misses from odd formatting). It parses every non-test `.go` file of the checked packages and fails on:
+
+- any import outside the allow-list (`errors`, `fmt`, `math`, `math/bits`, `slices`, `sort`, `strings`, `encoding/binary`, `hash/crc32`, `hash/fnv`) or the other checked packages;
+- any `go` statement;
+- any `select` statement;
+- any channel type, send or receive;
+- any import of `time`, `math/rand` or `math/rand/v2` (reported with a specific message even though the allow-list already excludes them).
+
+Checked packages: `internal/raft` and the client state machine `internal/client/clientsm` (§5.5). `_test.go` files are not checked (tests may import `testing`), but they must stay deterministic by the same rules. The checker has its own unit tests with small fixture sources for every rule.
 
 **Why this makes chaos testing reproducible:** with no hidden inputs, a run is a pure function of (initial config, seed). The simulator owns every source of nondeterminism: message delivery order, delays, drops, crash points, client arrival times and election jitter. It draws all of them from one seeded RNG in a single-threaded loop. Replaying a seed therefore replays the exact same sequence of `Tick`/`Step` calls, and the same bug appears at the same step. Without this design, a failure seen once in a thousand runs could not be debugged.
 
@@ -203,7 +229,7 @@ func NewNode(cfg Config, s RestoredState) (*Node, error) // from Storage.Load()
 func (n *Node) Tick()                                   // advance logical clock by 1
 func (n *Node) Step(m Message) error                    // deliver a message from a peer
 func (n *Node) Propose(cmd []byte) (index, term uint64, err error) // ErrNotLeader{LeaderHint}
-func (n *Node) ReadIndex(reqID uint64) error            // optional optimization (chunk 8)
+func (n *Node) ReadIndex(reqID uint64) error            // optional optimization (chunk 6, task 6.6)
 func (n *Node) Compact(index uint64, snapData []byte) error // driver took a snapshot at index
 func (n *Node) HasReady() bool
 func (n *Node) Ready() Ready
@@ -217,16 +243,23 @@ type Ready struct {
     Snapshot         *Snapshot   // received via InstallSnapshot, to persist then restore
     Messages         []Message   // send ONLY after the above are durable
     CommittedEntries []Entry     // apply in index order, after persistence
-    ReadStates       []ReadState // ReadIndex results (chunk 8)
+    ReadStates       []ReadState // ReadIndex results (optional, task 6.6)
 }
 ```
 
-Driver contract, the same in all three drivers:
+Driver contract, the same ordering in all three drivers:
 
-1. Persist `HardState`, `TruncateFrom`+`Entries` and `Snapshot` atomically and durably (fsync when enabled).
-2. Send `Messages`.
+1. Persist `HardState`, `TruncateFrom`+`Entries` and `Snapshot` atomically and durably (fsync when enabled). **If the Ready has nothing to persist, skip the write and the fsync** (a pure-message Ready, e.g. heartbeats, costs no disk I/O).
+2. Only once that persistence is durable: send `Messages`.
 3. Apply `CommittedEntries` in order (or restore `Snapshot` into the state machine).
 4. Call `Advance(rd)`.
+
+**One Ready at a time.** After `Ready()` returns, `HasReady()` is false and the node emits no new Ready until `Advance` is called for it. `Tick`, `Step` and `Propose` may still be called in the meantime; their effects accumulate and appear in the next Ready.
+
+**How "durable" is reached differs per driver:**
+
+- *Real server:* `Save` blocks until `fsync` returns, then steps 2–4 run immediately.
+- *Simulator (and playground):* fsync takes simulated time. The driver hands the Ready's persistence to `MemStorage.Save`, which records it as **pending**, and schedules a **sync-complete event** after a latency drawn from the profile (e.g. 0.1–5 ms with occasional spikes, §7.3). Steps 2–4 (release `Messages`, apply `CommittedEntries`, `Advance`) run **only when that event fires**. A crash can land between `Save` and sync completion; the pending writes are then lost or partly kept depending on the crash mode (§4.6), and the Ready's messages are never sent. This exercises both crash modes with fsync ON (pitfall P20). A Ready with nothing to persist still waits for its own (zero-latency) completion event, so ordering stays uniform.
 
 ### 4.3 State (exactly Fig. 2)
 
@@ -258,7 +291,11 @@ Heartbeats are ordinary `MsgApp` with zero entries. They go through the same con
 **Terms (§5.1):** any message with `term > currentTerm` makes the node set `currentTerm = term`, `votedFor = none` and become follower *before* processing the message. Messages with a lower term get rejected with our term (requests) or dropped (responses).
 
 **Election (§5.2), timers counted in ticks:**
-- `HeartbeatTicks = 1` (10 ms) and `ElectionTicks = 10`. The randomized timeout is drawn uniformly from `[ElectionTicks, 2*ElectionTicks)`, which is 100–200 ms at 10 ms/tick. The paper suggests 150–300 ms (§9.3). We start at 10/20 ticks for faster sim runs, the real server takes them as flags, and every results file records the values. Keeping broadcastTime ≪ electionTimeout ≪ MTBF (§5.6) holds on localhost.
+- `HeartbeatTicks = 1` (10 ms). The randomized timeout is drawn uniformly from `[ElectionTicks, 2*ElectionTicks)` (decision D9):
+  - **simulator:** `ElectionTicks = 10`, i.e. 100–200 ms at 10 ms/tick, for faster sim runs;
+  - **real server:** default `ElectionTicks = 15`, i.e. 150–300 ms, the range the paper suggests (§9.3). The real server's fsync and gRPC costs make the extra headroom worthwhile.
+  
+  Both are configurable (sim profile field, server flag) and every results file records the values used. Keeping broadcastTime ≪ electionTimeout ≪ MTBF (§5.6) holds on localhost.
 - The election timer is reset **only** when (a) a vote is granted, (b) a valid `MsgApp`/`MsgSnap` arrives from the current-term leader, or (c) the node starts an election (Fig. 2, Followers rule 2). It is not reset on rejected votes or stale messages.
 - Candidate: increments term, votes for itself, persists `HardState`, then sends `MsgVote`. Votes are counted only from responses whose term equals `currentTerm`.
 - Vote granted iff `term >= currentTerm`, `votedFor ∈ {none, candidate}` and the candidate's log is at least as up-to-date, i.e. `(lastLogTerm, lastLogIndex)` compared lexicographically (§5.4.1).
@@ -269,7 +306,8 @@ Heartbeats are ordinary `MsgApp` with zero entries. They go through the same con
 - Follower `commitIndex = max(commitIndex, min(leaderCommit, index of last new entry))` (Fig. 2 rule 5).
 - **Fast backup** on reject: if the follower's log is too short, reply `conflictIndex = lastIndex+1, conflictTerm = 0`. Otherwise reply `conflictTerm = term at prevLogIndex` and `conflictIndex =` the first index of that term in the follower log. Leader: if it has entries with `conflictTerm`, it sets `nextIndex = (last index of that term in its log) + 1`, otherwise `nextIndex = conflictIndex`. This takes one RPC per conflicting term instead of one per entry.
 - **Stale replies:** a reply is ignored unless `resp.term == currentTerm` and the node is still leader. `matchIndex = max(matchIndex, resp.matchIndex)`, using the index echoed from the request, never the current log length. `nextIndex` never drops below `matchIndex+1`.
-- **Pipelining:** the leader optimistically advances `nextIndex` after sending, so it can have up to `MaxInflightMsgs` (default 64) appends in flight per follower. A reject resets it using fast backup. This is safe because of the no-truncate-on-match rule above.
+- **One batch at a time, no pipelining (core path):** per follower, the leader has at most one append carrying entries in flight. It sends entries `[nextIndex, nextIndex+MaxEntriesPerMsg)`, then waits. On a success reply it advances `matchIndex`/`nextIndex` and immediately sends the next batch if there is more. If no reply arrives (loss, partition), the next heartbeat resends from `nextIndex` with up to `MaxEntriesPerMsg` entries, so heartbeats double as retransmission. A reject moves `nextIndex` back with fast backup and sends again. This keeps the leader's progress state simple to argue about.
+- **Pipelining is optional (chunk 6, task 6.5):** letting up to `MaxInflightMsgs` appends be in flight per follower (optimistically advancing `nextIndex`) is safe thanks to the no-truncate-on-match rule, but it is done only if benchmarks show a benefit, and only followed by a full 1,000-seed chaos rerun.
 - **Batching:** at most `MaxEntriesPerMsg` (default 256) entries per append.
 
 **Commit rule (§5.4.2, Fig. 8):** the leader sets `commitIndex = N` for the largest N with `N > commitIndex`, a majority of `matchIndex ≥ N` (leader included) and **`log[N].term == currentTerm`**. Earlier-term entries commit only indirectly. The leader counts *itself* toward the majority only for entries it has **durably persisted**: the driver reports this by calling `Advance`, which sets the leader's own matchIndex to the last persisted index.
@@ -280,7 +318,7 @@ Heartbeats are ordinary `MsgApp` with zero entries. They go through the same con
 3. A received snapshot is durable before `MsgSnapResp`.
 4. Entries are applied only after they are committed *and* the local copy is durable.
 
-The `Ready` bundle enforces all four: messages in a Ready are produced by the same step that produced its persistence obligations, and the driver sends them only after the fsync returns. (The thesis allows the leader to send appends in parallel with its own fsync. We skip that optimization to keep the argument simple and note it as future work.)
+The `Ready` bundle enforces all four: messages in a Ready are produced by the same step that produced its persistence obligations, and the driver sends them only after the persistence is durable (after `fsync` returns in the real server, at the sync-complete event in the simulator, §4.2). (The thesis allows the leader to send appends in parallel with its own fsync. We skip that optimization to keep the argument simple and note it as future work.)
 
 **Apply path:** the core emits `CommittedEntries` in strictly increasing, gap-free index order, starting at `lastApplied+1`. The driver applies them to `kv.StateMachine.Apply(entry) Result` and resolves waiters by `(index, term)`. After a restart, `lastApplied = snapshot.lastIncludedIndex`, and entries after it are re-applied once they are committed again. Re-applying is safe because the state machine is deterministic and rebuilt from the snapshot.
 
@@ -289,15 +327,20 @@ The `Ready` bundle enforces all four: messages in a Ready are produced by the sa
 ```go
 type Storage interface {
     Load() (raft.RestoredState, error)              // HardState, snapshot meta+data, entries after snapshot
-    Save(hs *raft.HardState, truncateFrom uint64, ents []raft.Entry, snap *raft.Snapshot) error // atomic; durable iff Sync
+    Save(hs *raft.HardState, truncateFrom uint64, ents []raft.Entry, snap *raft.Snapshot) error // atomic; durable once synced
     Compact(snapIndex uint64, snap raft.Snapshot) error   // persist snapshot, then drop covered log
 }
 ```
 
-**MemStorage (simulator):** keeps two layers, `durable` and `pending`. `Save` writes to `pending`, and the sync step folds `pending` into `durable`. `Crash()` models a power loss:
+Drivers call `Save` only when the Ready has something to persist (§4.2).
+
+**MemStorage (simulator):** keeps two layers, `durable` and `pending`. `Save` appends one batch (the Ready's records) to `pending`. The simulator later calls `CompleteSync()` from the sync-complete event (§4.2), which folds the oldest pending batch into `durable`. Syncs complete in FIFO order, like a single disk queue (with one Ready outstanding per node there is at most one pending batch anyway). `Crash()` models a power loss at any moment, including **between `Save` and sync completion**:
 - `CrashLoseUnsynced` (default): discard everything pending.
 - `CrashKeepPrefix` (adversarial): keep a random, seed-chosen prefix of pending records, and corrupt the last kept record with probability p. This models a real disk persisting some of the unsynced writes, and recovery must treat a torn last record as absent.
-With fsync ON the window between Save and sync is empty, so neither mode can lose acknowledged data. With `fsync=off` the harness *should* find violations, and we keep a test showing that it does (§7.6).
+
+Because messages, applies and `Advance` wait for sync completion, both modes are exercised **with fsync ON**: a crash before completion may lose the pending writes, but nothing that depended on them has left the node, so no acknowledged data can be lost. With the sim's `fsync=off` mode (messages released at `Save`, before the sync completes) the harness *should* find violations, and we keep a test showing that it does (§7.6).
+
+The real server keeps a blocking fsync (§4.2): its `Save` returns only once the data is durable.
 
 **File WAL (real nodes):**
 - Segment files `wal-<firstIndex:016x>.log`, rotated at 64 MiB.
@@ -318,10 +361,13 @@ With fsync ON the window between Save and sync is empty, so neither mode can los
 
 ### 5.2 Sessions and exactly-once ([Thesis] §6.3)
 
-- The client picks a random 64-bit `ClientID` at startup (`crypto/rand` in real clients, the sim RNG in the simulator). Collision risk is about n²/2⁶⁵, negligible at our scale. This avoids a `RegisterClient` log round-trip; a registered client ID is listed as an alternative in the interview guide.
+- The client picks a random 64-bit `ClientID` at startup (`crypto/rand` in real clients, the sim RNG in the simulator; decision D8). Collision risk is about n²/2⁶⁵, negligible at our scale. This avoids a `RegisterClient` log round-trip; a registered client ID is listed as an alternative in the interview guide.
 - The client has **one outstanding request at a time** and increments `Seq` for every new operation. A retry reuses the same `Seq`.
 - The state machine keeps `sessions[ClientID] = {LastSeq, LastResult}` **as part of the replicated state**, so it is applied deterministically on every replica and included in snapshots.
-- Apply of a write: if `Seq <= LastSeq`, return `LastResult` without re-executing (`Seq < LastSeq` cannot happen with one outstanding request; we treat it as an invariant violation in the simulator). Otherwise execute and record.
+- Apply of a command with sequence number `Seq`:
+  - `Seq > LastSeq`: execute, then record `{LastSeq = Seq, LastResult}`. (Gaps are fine: an op whose outcome was unknown may never have been committed.)
+  - `Seq == LastSeq`: a retry of the latest op; return `LastResult` without re-executing.
+  - `Seq < LastSeq`: **do not execute**; the result is `ErrStale`, and no client waits for it. This is legal, not a bug: a delayed duplicate or a stale in-flight request (e.g. an attempt whose outcome the client already gave up on as unknown before moving to `Seq+1`) can be committed after the client moved on. Panicking or flagging it as a violation would crash correct replicas; re-executing it would apply an old write twice (pitfall P21).
 - Gets also go through the session table (cached result), which keeps one code path. Memory use is O(clients).
 - Session expiry is **not** implemented in v1. Our client count is bounded: sim clients are fixed, and in the playground only internal synthetic clients write. Deterministic, log-driven expiry is future work.
 
@@ -329,7 +375,7 @@ With fsync ON the window between Save and sync is empty, so neither mode can los
 
 **v1: reads go through the log.** A Get is proposed like a write and answered when applied. It is linearizable by the same argument as writes, with no extra mechanism. The cost is a replicated, fsynced entry per read.
 
-**Optional (chunk 8): ReadIndex ([Thesis] §6.4, [Raft] §8).** The leader (1) has committed its term's no-op, (2) records `readIndex = commitIndex`, (3) confirms it is still leader by getting heartbeat acks from a majority *for that read request* (tracked by a request ID in the `MsgApp` context), (4) waits for `lastApplied ≥ readIndex` and then (5) reads locally. Benchmarks report both read paths separately. We do not use leases (see non-goals).
+**Optional (chunk 6, task 6.6): ReadIndex ([Thesis] §6.4, [Raft] §8).** The leader (1) has committed its term's no-op, (2) records `readIndex = commitIndex`, (3) confirms it is still leader by getting heartbeat acks from a majority *for that read request* (tracked by a request ID in the `MsgApp` context), (4) waits for `lastApplied ≥ readIndex` and then (5) reads locally. Benchmarks report both read paths separately. We do not use leases (see non-goals).
 
 ### 5.4 Server-side waiters
 
@@ -341,6 +387,13 @@ The client knows the server list and caches the `leaderHint`.
 - `NotLeader{hint}`: retry at the hint immediately, or at the next server if there is no hint.
 - `ErrRetry`, a transport error or a per-attempt timeout (default 500 ms): back off with exponential delay plus jitter (10 ms → 320 ms) and try the next server.
 - The overall operation deadline is configurable. When it expires, the client reports `Unknown` for writes, and that is exactly how the history records it (§7.4).
+
+**The client is a pure state machine** (`internal/client/clientsm`), built like `raft.Node`, so the real client and the simulated clients share exactly the same retry/redirect/backoff logic:
+
+- **Inputs:** `Start(op)`, `OnResponse(attemptID, result)`, `OnTimer(timerID)`, each with the current time given by the caller (an integer count of microseconds). Jitter comes from an injected `Rand`, as in the core.
+- **Outputs:** a list of actions: `Send{attemptID, server, request}`, `SetTimer{timerID, at}` (per-attempt timeout, backoff, overall deadline), `Complete{result}` (OK, a value, or `Unknown`).
+- **No goroutines, no `time`, no global randomness, no I/O inside it.** It is covered by the purity checker (§4.1).
+- **Drivers:** `internal/client` wraps it with goroutines, `time.Timer`s and gRPC calls for the real CLI and benchmark clients; `internal/sim` drives it from the event loop (sends become SimNet messages, timers become events). A response for an old attempt ID is ignored.
 
 ---
 
@@ -362,16 +415,20 @@ Layers: **unit → deterministic sim scenarios → chaos → linearizability →
 
 - `raft`: each Fig. 2 rule in isolation, using a tiny `network` helper that delivers messages synchronously between in-memory Nodes. It covers term handling, vote granting, up-to-date checks, AppendEntries consistency/truncation, fast backup, the commit rule (including a scripted **Fig. 8** scenario), stale replies and snapshots.
 - `storage/wal`: round trip; **truncate the file at every byte offset** of the last record and assert that recovery returns exactly the fully written prefix; flip a byte in a middle record and assert a corruption error; crash between snapshot rename and segment deletion.
-- `kv`: apply semantics, dedup, snapshot round trip (with the session table), deterministic snapshot bytes.
-- `client`: redirect and retry logic against a fake server.
+- `kv`: apply semantics, dedup (`Seq == LastSeq` → cached result; `Seq < LastSeq` → `ErrStale`, not executed, P21), snapshot round trip (with the session table), deterministic snapshot bytes.
+- `client/clientsm`: redirect, backoff, same-seq retry and deadline → `Unknown`, driven by scripted inputs with explicit times (no real clock).
+- `storage`: MemStorage pending/durable layers, both crash modes, including "crash between Save and sync completion loses the pending writes".
+- `scripts/purity`: one fixture per rule (forbidden import, `go`, `select`, channels, `time`, `math/rand`).
 
 ### 7.2 Deterministic simulator (`internal/sim`)
 
 - **One process, one goroutine.** The event queue is a min-heap ordered by `(virtualTime, seq)`, where `seq` is an insertion counter, so ties break deterministically.
 - **Virtual clock:** an `int64` count of microseconds. Each node gets a `Tick` event every 10 ms of virtual time. An optional per-node clock-skew factor (±5%) models clock drift (so timers fire at slightly different rates), drawn from the seed.
 - **SimNet:** every message becomes a delivery event after a delay drawn from the profile's distribution. Reordering follows from random delays. Loss and duplication are probabilistic. Partitions are a **directed** link matrix `up[from][to]`, so asymmetric partitions are a single matrix edit.
-- **One seeded RNG:** `math/rand/v2` with a `PCG` source seeded from `-seed`. Its algorithm is specified, so the stream is stable across Go versions. Per-node `Rand` instances get their seeds from the master RNG in node-ID order at construction.
-- **Sim clients:** state machines inside the event loop. They use the same retry/redirect logic as the real client library (shared code in `internal/client`, with a transport interface).
+- **Simulated disk:** each node's `Save` schedules a **sync-complete event** after a latency drawn from the profile (e.g. uniform 0.1–5 ms, with a small probability of a 20–50 ms spike). Only that event releases the Ready's messages, applies its committed entries and calls `Advance` (§4.2). Crashes can therefore land between `Save` and sync completion.
+- **One seeded RNG:** `math/rand/v2` with a `PCG` source seeded from `-seed`. Per-node `Rand` instances get their seeds from the master RNG in node-ID order at construction.
+- **Determinism scope:** a run is reproducible for the **same commit and the same Go version**. PCG's algorithm is specified, but the `math/rand/v2` methods built on it (`IntN`, `Float64`, shuffles) may change between Go releases, so the repro line includes the Go version (§7.3).
+- **Sim clients:** the pure client state machine `internal/client/clientsm` (§5.5) driven from the event loop: its `Send` actions become SimNet messages and its `SetTimer` actions become events. The real client runs the same state machine with goroutines and timers.
 - **Trace:** every processed event appends `(time, node, kind, from, to, term, index)` to a SHA-256 hasher, and optionally to a text trace with `-trace`.
 
 **Determinism hazards in Go, and how each is removed in sim mode:**
@@ -379,10 +436,11 @@ Layers: **unit → deterministic sim scenarios → chaos → linearizability →
 | Hazard | Elimination | Detected by |
 |---|---|---|
 | Map iteration order (randomized per range) | No ranging over maps in the core or sim when the order can affect output: sorted slices for peers, sorted keys in snapshots and histories | `TestDeterminism` (a randomized iteration shows up as a trace-hash mismatch) |
-| Goroutine scheduling | Sim mode is single-threaded; the core has no goroutines (purity check); sim clients are event-driven | purity script + `TestDeterminism` |
-| Wall-clock time | Only the virtual clock exists in sim; the core has no `time` import | purity script |
-| Unseeded/global randomness | Only the master PCG RNG; the core receives `Rand` by injection; `math/rand` global functions are banned in `internal/raft` and `internal/sim` by grep | purity script + `TestDeterminism` |
-| `select` with several ready channels | No channels in the core or sim | purity script |
+| Goroutine scheduling | Sim mode is single-threaded; the core and the client state machine have no goroutines (purity check); sim clients are event-driven | purity checker + `TestDeterminism` |
+| Wall-clock time | Only the virtual clock exists in sim; the core and the client state machine have no `time` import | purity checker |
+| Unseeded/global randomness | Only the master PCG RNG; the core and the client state machine receive `Rand` by injection and cannot import `math/rand`; `internal/sim` uses only the master RNG | purity checker + `TestDeterminism` |
+| `select` with several ready channels | No channels in the core, the client state machine or the sim | purity checker (core, clientsm) + review (sim) |
+| Go version changes to `math/rand/v2` methods | Reproducibility is promised only for the same commit and Go version; the repro line records both | repro line + nightly cross-process check |
 | Unstable sort (`sort.Slice`) on equal keys | Always sort by a total order (with ID or seq tie-break), or use `slices.SortStableFunc` | `TestDeterminism` |
 | Pointer addresses / `%p` in traces | Traces contain only IDs and integers | review |
 
@@ -394,25 +452,28 @@ At random intervals drawn from the seed, the nemesis picks one fault:
 
 | Fault | Details |
 |---|---|
-| Crash node / crash leader | Drop all volatile state; `MemStorage.Crash()` (mode from profile); pending client requests at that node are lost |
+| Crash node / crash leader | Drop all volatile state; `MemStorage.Crash()` (mode from profile), which may land between a `Save` and its sync completion (pending writes lost or partly kept, with fsync ON); pending client requests at that node are lost |
 | Restart | New `raft.Node` from `Storage.Load()`, new state machine from snapshot + re-apply |
 | Partition | random split; **isolate leader**; minority/majority; **asymmetric** (A→B up, B→A down); "bridge" (one node sees both halves) |
 | Heal | restore all links |
-| Network weather | delay (uniform 1–50 ms, with spikes up to 500 ms), loss 0–20%, duplication 0–10% |
+| Network weather | delay (uniform 1–50 ms, with spikes up to 500 ms), loss 0–20%, duplication 0–10% (a duplicate-heavy profile raises duplication and client retries to exercise stale sessions, P21) |
+| Disk weather | sync latency from the profile (0.1–5 ms with occasional 20–50 ms spikes); slower disks widen the crash-before-sync window |
 
 A run has three phases. During **chaos** (e.g. 30 s virtual) clients run continuously while faults are injected. During **heal** all faults are removed and every node is restarted. During **settle** (10 s virtual) every client must complete its outstanding op, and a final read must succeed on every key used. Failing to settle is a **liveness failure**, reported as its own category.
 
 **Result categories, all reported separately:** `PASS`, `SAFETY_VIOLATION` (invariant), `LINEARIZABILITY_VIOLATION`, `LINEARIZABILITY_UNKNOWN` (checker timeout), `LIVENESS_FAILURE`, `PANIC`. Only `PASS` counts as a pass.
 
 **Repro line:** every non-pass prints exactly one line, e.g.
-`go run ./cmd/raftkv-sim -seed 8231 -profile chaos -duration 30s   # commit a1b2c3d, result=SAFETY_VIOLATION(LeaderCompleteness) at t=12.345s`
-Profiles are named, versioned config structs in code, so the seed plus the profile name fully determine a run.
+`go run ./cmd/raftkv-sim -seed 8231 -profile chaos -duration 30s   # commit a1b2c3d, go1.27.4, result=SAFETY_VIOLATION(LeaderCompleteness) at t=12.345s`
+Profiles are named, versioned config structs in code, so the seed plus the profile name fully determine a run for a given commit and Go version (§7.2).
 
 **Regression seeds:** each fixed bug adds `testdata/seeds/<bug-name>.txt` (seed + profile) and a named test `TestRegression_<BugName>` that replays it.
 
 ### 7.4 Linearizability (Porcupine)
 
-- History: each sim client records `{clientID, input(op,key,value), call time, return time, output}` in virtual time. Writes whose outcome is unknown (timeout, crash, retries exhausted) are recorded with **return time = +∞**, so they may or may not have taken effect; this is the standard Porcupine treatment for indeterminate ops. Treating them as failed would produce false violations, and dropping them would hide real bugs.
+- History: each sim client records `{clientID, input(op,key,value), call time, return time, output}` in virtual time. Ops whose outcome is unknown (timeout, crash, retries exhausted) are handled by kind:
+  - **unknown Get: dropped** from the history. A read with no result has no effect on state, so removing it cannot hide a violation.
+  - **unknown Put/Delete:** recorded with **return time = +∞** and an "unknown" output, so they may or may not have taken effect; this is the standard Porcupine treatment for indeterminate ops. The **model accepts any output** for an op marked unknown (it only applies the state change). Treating them as failed would produce false violations, and dropping them would hide real bugs.
 - Model: a per-key register with Put/Delete/Get. `Partition` splits the history **by key**, so each key is checked independently. This is valid because linearizability is local (compositional) per object.
 - **Keeping it fast and bounded:**
   1. Partition by key, with a keyspace sized so that each key sees roughly ≤ 150 ops per run (e.g. 5 clients × 30 s → about 20 keys).
@@ -420,7 +481,7 @@ Profiles are named, versioned config structs in code, so the seed plus the profi
   3. A bounded number of concurrent clients (5), since concurrency drives the search space.
   4. A bounded number of unknown ops per key: the client deadline is long enough that most retries complete.
   5. `CheckOperationsVerbose(model, history, timeout)` with a per-run timeout (CI 5 s, nightly 30 s).
-- **A timeout is `LINEARIZABILITY_UNKNOWN`, never a pass.** In CI, any UNKNOWN fails the job with a distinct message (sizes are tuned so this does not happen). The nightly summary prints counts per category. Failing and unknown runs save Porcupine's HTML visualization as an artifact.
+- **A timeout is `LINEARIZABILITY_UNKNOWN`, never a pass.** In CI **and in the nightly job**, any UNKNOWN fails the job with a distinct message (decision D5; sizes are tuned so this does not happen). The nightly summary prints counts per category. Failing and unknown runs save Porcupine's HTML visualization as an artifact.
 
 ### 7.5 Invariants checked after every simulator step (Fig. 3 and more)
 
@@ -433,16 +494,18 @@ An `invariants.Checker` observes every node's state after every event. Each chec
 | **Log Matching** (§5.3) | global registry `(index, term) → (dataHash, prevTerm)`; any node holding an entry at (i, t) must match it. Matching `prevTerm` makes the prefix property hold by induction |
 | **Leader Completeness** (§5.4) | global `committed[index] = (term, hash)` from every node's commitIndex; on becoming leader in term T, the node's log (or snapshot) contains every committed entry |
 | **State Machine Safety** (§5.4.3) | global `applied[index] = (term, hash)`; every node applying index i applies the same entry. Each node applies gap-free, increasing indices |
-| Term monotonicity | a node's `currentTerm` never decreases, **including across crash/restart** (catches an unpersisted term) |
-| Vote uniqueness | a node never grants two different candidates a vote in the same term, including across restarts (catches an unpersisted votedFor) |
+| Term monotonicity | within a node's lifetime, `currentTerm` never decreases. **Across crash/restart** the check uses externally visible state: the simulator records, per node, the highest term the node ever put in a message that was actually **sent** (released after sync). After a restart, the node's durable `currentTerm` must be ≥ that value. A term that existed only in memory and was lost in a crash is legal, because nobody saw it. Catches an unpersisted term (P2). |
+| Vote uniqueness | based on `MsgVoteResp{granted}` messages actually **sent**: for each `(voter, term)` the simulator records the candidate of the first granted vote; a second sent grant for a different candidate in the same term, in the same or a later lifetime, is a violation. Catches an unpersisted votedFor (P1). |
 | Commit monotonicity | `commitIndex` never decreases within a node's lifetime |
 | Replica convergence | at the end of settle, all live replicas have identical state-machine hashes |
+
+**Compacted prefixes (chunk 7):** once snapshots land, a node's log no longer starts at index 1. Leader Append-Only and Log Matching must then compare only the indices a node still holds (above its snapshot index), and treat the snapshot's `(lastIncludedIndex, lastIncludedTerm)` as the matching point for the compacted prefix. Leader Completeness accepts a committed entry as present if it is covered by the node's snapshot. Task 7.3 updates the checks accordingly.
 
 A violation stops the run, prints the property, the step and the repro line, and dumps the last 200 trace events.
 
 ### 7.6 Harness self-test (mutation testing)
 
-Behind the build tag `raftbugs` there are knobs that deliberately reintroduce classic bugs (default off, compiled out otherwise). `TestHarnessCatches_<Bug>` enables one knob and asserts that chaos finds a non-PASS result within N seeds. If the harness cannot catch a known bug, a green chaos run proves little, so this test is what gives the chaos results meaning.
+Behind the build tag `raftbugs` there are knobs that deliberately reintroduce classic bugs (default off, compiled out otherwise). `TestHarnessCatches_<Bug>` enables one knob and asserts that chaos finds a non-PASS result within N seeds. If the harness cannot catch a known bug, a green chaos run proves little, so this test is what gives the chaos results meaning. Besides the core knobs named in §7.7, the simulator's `fsync=off` mode (a Ready's messages are released at `Save`, before its sync completes) is part of the self-test and must produce a non-PASS result.
 
 ### 7.7 Classic pitfalls and which test catches them
 
@@ -463,19 +526,20 @@ Behind the build tag `raftbugs` there are knobs that deliberately reintroduce cl
 | P13 | Not stepping down on a higher term in a *response* | unit test |
 | P14 | Dedup table missing from snapshots → duplicate apply after InstallSnapshot | `kv` snapshot round-trip test; Porcupine under dup + snapshot-heavy chaos |
 | P15 | Replying OK for index i when a different entry (another term) was applied at i | waiter unit test; Porcupine under leader-isolation chaos |
-| P16 | Reads served by a deposed leader from local state | Porcupine with the isolate-leader partition (applies to ReadIndex, chunk 8) |
+| P16 | Reads served by a deposed leader from local state | Porcupine with the isolate-leader partition (applies to ReadIndex, task 6.6) |
 | P17 | ReadIndex before the leader committed an entry in its term | unit test; Porcupine |
 | P18 | Installing an older snapshot over newer state | unit test (`lastIncludedIndex ≤ commitIndex` ignored) |
 | P19 | Torn WAL tail treated as fatal (node can't restart) or mid-log corruption silently skipped | WAL byte-offset truncation + bit-flip tests |
-| P20 | Sending messages before the fsync of the state they depend on | driver contract test (MemStorage asserts no Message leaves while its Ready is unsynced); `CrashKeepPrefix` chaos |
+| P20 | Sending messages before the fsync of the state they depend on | simulated disk latency (§4.2, §7.2): the sim driver releases a Ready's messages only at its sync-complete event, and a driver contract test asserts no message leaves while its Ready is pending; chaos with crashes landing between `Save` and sync completion (`CrashLoseUnsynced` and `CrashKeepPrefix`, fsync ON); term/vote invariants based on sent messages (§7.5); sim `fsync=off` mode must be caught (§7.6) |
+| P21 | Treating a stale session request (`Seq < LastSeq`) as impossible (panic/violation) or re-executing it, when a delayed duplicate or a stale in-flight request commits after the client moved on | `kv` unit test (`Seq < LastSeq` → `ErrStale`, not executed; `Seq == LastSeq` → cached result); Porcupine under duplicate-heavy chaos |
 
 ### 7.8 What runs where
 
-| Where | What | Expected runtime (estimate; measured numbers replace these once chunk 3 lands) |
+| Where | What | Expected runtime (estimate; measured numbers replace these once chunk 4 lands) |
 |---|---|---|
-| `make check` (local, after every task) | `gofmt -l` empty, `go vet`, linter (if approved), purity script, `go test -race -count=1 ./...` (includes `TestDeterminism`, scripted scenarios, ~20 short sim runs), chaos smoke: 50 seeds × 10 s virtual (no `-race`) | target ≤ 3 min on M2 |
-| CI on every push/PR | same as `make check`, plus `-tags raftbugs` harness self-test, quick subset | target ≤ 8 min |
-| Nightly (cron) + manual `workflow_dispatch` | 1,000 seeds × 30 s virtual across 4 matrix shards, all profiles, cross-process determinism check, full harness self-test; failing seeds + traces + Porcupine HTML uploaded as artifacts | target ≤ 45 min wall |
+| `make check` (local, after every task) | `gofmt -l` empty, `go vet`, staticcheck, purity checker (`go run ./scripts/purity`), `go test -race -count=1 ./...` (includes `TestDeterminism`, scripted scenarios, ~20 short sim runs), chaos smoke: 50 seeds × 10 s virtual (no `-race`) | target ≤ 3 min on M2 |
+| CI on every push/PR | same as `make check`, plus `-tags raftbugs` harness self-test, quick subset; any `LINEARIZABILITY_UNKNOWN` fails | target ≤ 8 min |
+| Nightly (cron) + manual `workflow_dispatch` | 1,000 seeds × 30 s virtual across 4 matrix shards, all profiles, cross-process determinism check, full harness self-test; failing seeds + traces + Porcupine HTML uploaded as artifacts; any non-PASS (including UNKNOWN) fails | target ≤ 45 min wall |
 | On demand locally | `make chaos SEEDS=1000 PROFILE=chaos` (uses all cores via a process pool of independent runs; each run is still single-threaded and deterministic) | measured, recorded in results |
 
 Real-transport integration tests (3 nodes over gRPC on localhost, in one test process) assert eventual outcomes with generous deadlines (for example "a leader exists within 5 s", "a write succeeds within 5 s after the leader is killed"). They never assert exact timings, which keeps them free of flakiness.
@@ -488,13 +552,15 @@ All benchmarks run against a **real 5-process localhost cluster** (`raftkv-serve
 
 **Methodology:**
 - Closed-loop clients; concurrency C ∈ {1, 8, 32, 64}. Each client is one session with one outstanding request.
-- Workloads: `write` (100% Put), `read-log` (100% Get via the log), `read-index` (100% Get via ReadIndex, if chunk 8 is done), `mixed` (50/50). Uniform keys over 10,000 keys, 128-byte values, keyspace preloaded.
+- Workloads: `write` (100% Put), `read-log` (100% Get via the log), `read-index` (100% Get via ReadIndex, if task 6.6 is done), `mixed` (50/50). Uniform keys over 10,000 keys, 128-byte values, keyspace preloaded.
 - **Warmup 10 s** (discarded), **measurement 30 s**, **3 repetitions**. We report the median rep, and show all three values in the results file.
 - Latency: client-side wall-clock from send to response, every sample kept, exact p50/p99/p99.9/max computed by sorting. Throughput = successful ops ÷ measurement window. Errors and retries are counted and reported.
+- **Elections during the run** (the number of term changes observed on the cluster during the measurement window) are reported for every benchmark and failover run. A non-zero count in a throughput run means the numbers include a leader change and are labelled as such.
+- The cluster runs with the real-server default `ElectionTicks = 15` (decision D9) unless a run says otherwise; the value is recorded in the results file.
 - **fsync ON is the default and the headline.** fsync OFF is run only as a labelled comparison (`"fsync": false, "UNSAFE": true`).
 - **Caveats printed in every results file:** localhost has no real network latency, all 5 nodes share one machine's CPU and disk, macOS `F_FULLFSYNC`, and the laptop's background load and thermal state. These numbers show relative behavior and are not production capacity.
 
-**Failover (real cluster), exact definition:** a writer client issues a Put every 5 ms with a 50 ms per-attempt timeout. The harness finds the leader via `status`, records **t0 immediately before sending SIGKILL** to it, polls `status` on the survivors every 5 ms to find **t1 = first observation of a leader with a higher term**, and records **t2 = the response time of the first write acknowledged after t0**. Reported: `election_ms = t1 − t0` and **`failover_ms = t2 − t0` (the client-visible unavailability window)**, over N = 30 trials (kill → measure → restart the killed node → wait until healthy → repeat), as median/p90/max with all samples kept. Resolution is about 5 ms because of polling. Failover depends mostly on the configured election timeout, which is recorded alongside it.
+**Failover (real cluster), exact definition:** a writer client issues a Put every 5 ms with a 50 ms per-attempt timeout. The harness finds the leader via `status`, records **t0 immediately before sending SIGKILL** to it, polls `status` on the survivors every 5 ms to find **t1 = first observation of a leader with a higher term**, and records **t2 = the response time of the first write acknowledged after t0**. Reported: `election_ms = t1 − t0` and **`failover_ms = t2 − t0` (the client-visible unavailability window)**, over N = 30 trials (kill → measure → restart the killed node → wait until healthy → repeat), as median/p90/max with all samples kept, together with the number of elections (term changes) per trial; more than one election in a trial means a split vote and is visible in the data. Resolution is about 5 ms because of polling. Failover depends mostly on the configured election timeout, which is recorded alongside it.
 
 **Failover (simulation):** the same definition in virtual time over 1,000 seeds with no other faults. Reported as a distribution and labelled "simulated; no fsync/CPU cost".
 
@@ -503,10 +569,11 @@ All benchmarks run against a **real 5-process localhost cluster** (`raftkv-serve
   ```json
   {"schema":1,"date":"…","git_commit":"…","git_dirty":false,
    "host":{"cpu":"Apple M2","cores":8,"ram_gb":8,"os":"macOS 26.5.2","go":"go1.27.4"},
-   "config":{"nodes":5,"tick_ms":10,"election_ticks":10,"heartbeat_ticks":1,"fsync":true,
-             "max_entries_per_msg":256,"snapshot_threshold":10000},
+   "config":{"nodes":5,"tick_ms":10,"election_ticks":15,"heartbeat_ticks":1,"fsync":true,
+             "max_entries_per_msg":256,"max_inflight_msgs":1,"snapshot_threshold":10000},
    "workload":{"name":"write","clients":32,"value_bytes":128,"keys":10000,"warmup_s":10,"duration_s":30,"reps":3},
-   "results":{"throughput_ops_s":[…],"latency_us":{"p50":…,"p99":…,"p999":…,"max":…},"errors":…},
+   "results":{"throughput_ops_s":[…],"latency_us":{"p50":…,"p99":…,"p999":…,"max":…},"errors":…,
+              "elections_during_run":[…]},
    "caveats":["localhost", "single machine", "macOS F_FULLFSYNC"]}
   ```
 - A Markdown summary table is appended to `bench/results/SUMMARY.md`. The README copies numbers only from these files.
@@ -522,6 +589,7 @@ One binary, `raftkv-playground`:
 - A single **stepper goroutine** owns the cluster. Every 10 ms of wall time it advances virtual time by 10 ms and processes all events due. HTTP handlers never touch the cluster directly: they send commands over a channel to the stepper, and the stepper publishes an immutable state frame (copied) for the SSE broadcaster. So there are no locks around Raft state.
 - Commands are stamped with the virtual time they took effect. The log `(vtime, command)` plus the seed makes a playground session **replayable in the simulator** (an "export repro" button; extra).
 - Synthetic writers: 3 internal sim clients write about 30 ops/s in total. Visitors control faults only, not data, which keeps the dedup table bounded and the content safe.
+- **Memory depends on snapshots.** At ≈30 writes/s the Raft log grows by ≈2.6 M entries per day (30 × 86,400), which a 512 MB instance cannot hold for long. The playground therefore takes snapshots and compacts the log (chunk 7, small threshold). If snapshots are cut (§16), the playground falls back to an **automatic periodic reset** (fresh cluster when the log passes a fixed entry count or after a fixed interval, announced in the UI), which bounds memory without snapshots.
 
 ### 9.2 API
 
@@ -539,7 +607,7 @@ One binary, `raftkv-playground`:
 
 State frame: `{vtime, nodes:[{id, alive, role, term, leader, commit, applied, lastIndex, logTail:[{i,t,op}]×8}], links:[[bool]], net:{delay_ms, loss_pct}, writes:{committed, per_sec}, failover:{killed_at, leader_at, first_write_at, ms}, lin:{windows_checked, violations, unknown, skipped, last_ms}, visitors:n, events:[last 20 actions]}`.
 
-**Why SSE instead of WebSocket:** the stream is one-way (server → browser), and actions are ordinary POSTs. SSE works with the standard library alone (no dependency), reconnects automatically in the browser, and passes through Render's proxy as plain HTTP.
+**Why SSE instead of WebSocket (decision D3):** the stream is one-way (server → browser), and actions are ordinary POSTs. SSE works with the standard library alone (no dependency), reconnects automatically in the browser, and passes through Render's proxy as plain HTTP.
 
 ### 9.3 UI layout (plain HTML/JS/CSS, no build step)
 
@@ -567,11 +635,11 @@ State frame: `{vtime, nodes:[{id, alive, role, term, leader, commit, applied, la
 - The badge shows `violations / checked / inconclusive / skipped`. A violating window's Porcupine HTML is kept (last 5) and linked from the UI.
 - Old namespaces are deleted by the synthetic clients after their window is checked, which keeps the KV map bounded.
 
-### 9.5 Multi-visitor safety (recommended: one global cluster)
+### 9.5 Multi-visitor safety (decided: one shared cluster, decision D4)
 
 | Option | Pros | Cons |
 |---|---|---|
-| **One global cluster (recommended)** | constant CPU/RAM regardless of visitors; visitors see each other's chaos, which is a fun demo of fault tolerance | one visitor can keep the cluster broken → needs rate limits + auto-heal |
+| **One global cluster (chosen)** | constant CPU/RAM regardless of visitors; visitors see each other's chaos, which is a fun demo of fault tolerance | one visitor can keep the cluster broken → needs rate limits + auto-heal |
 | One cluster per visitor, capped (e.g. 3) | private sandbox | 0.1 CPU can't run several clusters; visitors beyond the cap get nothing |
 
 Controls for the global cluster:
@@ -583,25 +651,25 @@ Controls for the global cluster:
 
 ### 9.6 Free hosting (Render)
 
-- Render Web Service, free instance type, deployed from `deploy/Dockerfile` (multi-stage: `golang:<pinned>` build → small runtime image). Listens on `$PORT`.
+- Render Web Service, free instance type, deployed via Docker (decision D6) from `deploy/Dockerfile` (multi-stage: `golang:<pinned>` build → small runtime image). Listens on `$PORT`.
 - Known limits ([Render free docs](https://render.com/docs/free)): spins down after **15 min without inbound traffic** and takes **up to about a minute** to spin back up; **750 free instance-hours per workspace per month**; may be restarted at any time; **ephemeral filesystem, no persistent disk**. Render's pricing page lists 512 MB RAM and 0.1 CPU for the free type; we verify this at signup (manual step).
 - Design consequences: (1) no disk dependence, since the playground uses MemStorage, and counters say "since server start"; (2) a 0.1 CPU budget, so frames go out at 10 Hz, at most one Porcupine check at a time, ≈30 ops/s; (3) the README warns about the cold start; (4) **no keep-alive pinger**: we accept cold starts rather than gaming the free tier; (5) the stepper keeps working if it falls behind (it processes events in catch-up mode and shows "lagging" in the UI).
-- Memory target: < 150 MB RSS, measured with a 1-hour soak test locally (`make soak`).
+- Memory target: < 150 MB RSS, measured with a 1-hour soak test locally (`make soak`). This target assumes snapshots (§9.1); without them the periodic auto-reset is what bounds memory.
 - Fallback if Render requires a card or misbehaves: Hugging Face Spaces (Docker SDK, free CPU tier, no card at the time of writing; verify). The same Dockerfile works.
 
 ---
 
 ## 10. CI/CD (GitHub Actions; free for public repos)
 
-Official actions only: `actions/checkout`, `actions/setup-go` (with `go-version-file: go.mod` and the built-in module cache), `actions/upload-artifact`. Tools are installed with `go install <tool>@<pinned version>`.
+Official actions only: `actions/checkout`, `actions/setup-go` (with `go-version-file: go.mod` and the built-in module cache), `actions/upload-artifact`. Tools are installed with `go install <tool>@<pinned version>` (staticcheck: the version pinned in §12).
 
 | Workflow | Trigger | Steps |
 |---|---|---|
-| `ci.yml` | push, pull_request | gofmt check → `go vet` → staticcheck (if approved) → purity script → `go test -race ./...` → chaos smoke (50 seeds) → harness self-test (quick) → `go build ./cmd/...` → docker build (no push) |
-| `nightly.yml` | cron `30 20 * * *` (02:00 IST) + `workflow_dispatch` (inputs: seeds, profile) | matrix of 4 shards × 250 seeds; cross-process determinism; full harness self-test; upload `chaos-failures/` (seeds, traces, Porcupine HTML) as artifacts; job fails on any non-PASS |
+| `ci.yml` | push, pull_request | the same steps as `make check` (gofmt check → `go vet` → staticcheck → purity checker → `go test -race -count=1 ./...` → chaos smoke (50 seeds)), then, once they exist, harness self-test (quick) → `go build ./cmd/...` → docker build (no push); any `LINEARIZABILITY_UNKNOWN` fails the job (D5) |
+| `nightly.yml` | cron `30 20 * * *` (02:00 IST) + `workflow_dispatch` (inputs: seeds, profile) | matrix of 4 shards × 250 seeds; cross-process determinism; full harness self-test; upload `chaos-failures/` (seeds, traces, Porcupine HTML) as artifacts; job fails on any non-PASS, including `LINEARIZABILITY_UNKNOWN` (D5) |
 | `deploy.yml` | `workflow_run` of `ci.yml` succeeded on `main` | `curl -fsS -X POST "$RENDER_DEPLOY_HOOK_URL"` (repo secret). Render auto-deploy is **disabled**, so only green commits deploy |
 
-Protoc is **not** needed in CI: generated `*.pb.go` files are committed, and `make proto` regenerates them locally. A CI step checks that the generated files' header version comment matches `proto/VERSION`, which catches stale codegen without installing protoc in CI.
+Protoc is **not** needed in CI: generated `*.pb.go` files are committed (decision D2), and `make proto` regenerates them locally. A CI step checks that the generated files' header version comment matches `proto/VERSION`, which catches stale codegen without installing protoc in CI.
 
 ---
 
@@ -615,27 +683,26 @@ Protoc is **not** needed in CI: generated `*.pb.go` files are committed, and `ma
 | Hugging Face Spaces (fallback only) | playground hosting | free CPU tier; sleeps when idle | no (verify) |
 | Docker Desktop | compose demo | free for personal/education/small business | no |
 | Homebrew, Go toolchain | build | free | no |
-| Overleaf (option A for LaTeX) | compile interview guide | free plan, compile time limit | no |
-| tectonic (option B for LaTeX) | local LaTeX compile | free, OSS | no |
+| tectonic (chosen for LaTeX, decision D7) | local LaTeX compile | free, OSS | no |
 | Porcupine, gRPC, protobuf, staticcheck | libraries/tools | OSS (MIT / Apache-2.0 / BSD-3 / MIT) | no |
 
 ---
 
-## 12. Dependencies (ALL pending approval; nothing gets added without it)
+## 12. Dependencies (all approved at pinned versions; anything not listed here still needs approval)
 
 | Dependency | Kind | Reason | Alternative considered |
 |---|---|---|---|
 | `github.com/anishathalye/porcupine` (MIT) | Go module, test + playground | proven linearizability checker with partitioning, timeouts and HTML visualization | writing our own WGL checker: days of work and itself a source of bugs |
 | `google.golang.org/grpc` (Apache-2.0) | Go module | transport, see comparison below | `net/rpc` (stdlib) |
 | `google.golang.org/protobuf` (BSD-3) | Go module | message encoding for gRPC | gRPC with a custom codec (hacky, hard to defend) |
-| `protoc` (`brew install protobuf`) + `protoc-gen-go`, `protoc-gen-go-grpc` (`go install …@pinned`) | dev tools, local only | codegen | `buf` (another tool to learn); hand-written descriptors (no) |
-| `honnef.co/go/tools/cmd/staticcheck` (MIT) | dev tool | high-signal linter, fast, few false positives | `golangci-lint`: aggregates many linters, heavier config, more noise; overkill here |
-| `tectonic` (brew) **or** Overleaf | dev tool / manual | compile `interview-guide.tex` | MacTeX (≈5 GB) |
+| `protoc` (`brew install protobuf`, installed by Raghav before chunk 5) + `protoc-gen-go`, `protoc-gen-go-grpc` (`go install …@pinned`) | dev tools, local only | codegen | `buf` (another tool to learn); hand-written descriptors (no) |
+| `honnef.co/go/tools/cmd/staticcheck` (MIT) — pinned version: *recorded when added* | dev tool | high-signal linter, fast, few false positives | `golangci-lint`: aggregates many linters, heavier config, more noise; overkill here |
+| `tectonic` (brew; decision D7) | dev tool, installed by Raghav | compile `interview-guide.tex` | Overleaf (manual upload, compile limits); MacTeX (≈5 GB) |
 | Docker images `golang:<pinned>` and `gcr.io/distroless/static` (or `alpine`) | base images | Dockerfile | building on Render's native Go runtime (less control over the Go version) |
 
 Everything else is the standard library: `flag` (CLI), `log/slog`, `net/http` (SSE), `hash/crc32` (Castagnoli), `crypto/rand`, `math/rand/v2`, `encoding/binary`, `encoding/json`, `embed`.
 
-**gRPC vs net/rpc (recommendation: gRPC).** `net/rpc` is in the standard library and needs no codegen, but it is frozen (the Go team accepts no new features). Its gob encoding is Go-only and not schema-checked, it has no per-call deadlines or `context` cancellation, no interceptors, no streaming, and no health/status conventions. gRPC gives us a `.proto` schema as a versioned wire contract, `context` deadlines on every RPC (which our retry and timeout logic needs), HTTP/2 connection multiplexing, interceptors for metrics, and the tool interviewers expect from industry. The cost is two dependencies and a codegen step, which committing the generated code keeps out of CI. The Raft core never sees protobuf types: `internal/transport` converts them, so the core stays dependency-free.
+**gRPC vs net/rpc (decided: gRPC, D2).** `net/rpc` is in the standard library and needs no codegen, but it is frozen (the Go team accepts no new features). Its gob encoding is Go-only and not schema-checked, it has no per-call deadlines or `context` cancellation, no interceptors, no streaming, and no health/status conventions. gRPC gives us a `.proto` schema as a versioned wire contract, `context` deadlines on every RPC (which our retry and timeout logic needs), HTTP/2 connection multiplexing, interceptors for metrics, and the tool interviewers expect from industry. The cost is two dependencies and a codegen step, which committing the generated code keeps out of CI. The Raft core never sees protobuf types: `internal/transport` converts them, so the core stays dependency-free.
 
 ---
 
@@ -643,12 +710,13 @@ Everything else is the standard library: `flag` (CLI), `log/slog`, `net/http` (S
 
 | Risk | Likelihood / impact | Mitigation |
 |---|---|---|
-| Timebox overrun (≈38 h of core work vs a 3–4 day budget) | high / high | strict chunk order (core first), cut list (§16), per-chunk estimates checked at each chunk end |
+| Timebox overrun (≈45 h of work vs a 3–4 day budget) | high / high | strict chunk order (core first), cut list (§16), per-chunk elapsed-vs-estimate reported in every chunk summary, and a formal checkpoint after chunk 4 (§14) |
 | Porcupine blow-up on long or highly concurrent histories | medium / medium | key partitioning, bounded runs and clients, per-check timeouts, UNKNOWN reported separately and treated as failure |
-| Determinism leaks (map order, unstable sort, hidden goroutine) | medium / high (irreproducible seeds) | purity script, `TestDeterminism` on every push, cross-process check nightly |
+| Determinism leaks (map order, unstable sort, hidden goroutine) | medium / high (irreproducible seeds) | purity checker, `TestDeterminism` on every push, cross-process check nightly |
 | Flaky real-transport tests (timing on CI runners) | medium / medium | assert eventual outcomes with generous deadlines; keep timing-sensitive logic in sim tests only |
 | Render free-tier limits (sleep, 0.1 CPU, restarts, possible card requirement) | medium / medium | design within budget (§9.6), README cold-start note, HF Spaces fallback with the same Dockerfile |
 | Harness finds a deep bug late (e.g. in snapshots) | medium / high | snapshot chaos profile with tiny thresholds as soon as snapshots land; mutation tests confirm the harness works |
+| Playground memory growth without snapshots | medium / medium | snapshots (chunk 7); periodic auto-reset fallback if they are cut (§9.1, §16) |
 | macOS fsync makes write numbers look poor | high / low | report honestly with the caveat; also show the fsync-off comparison clearly labelled; group commit is the real lever |
 | Benchmark noise on a laptop (thermal, background apps) | high / medium | 3 reps, median, all reps recorded; manual step: plugged in, apps closed |
 | Generated proto drift | low / low | committed code + version-header check |
@@ -661,85 +729,90 @@ Everything else is the standard library: `flag` (CLI), `log/slog`, `net/http` (S
 
 Every task lists its commit message, acceptance criteria and checks. "check" = `make check` (defined in CLAUDE.md) and must be green after each task. Estimates are for implementation work, not calendar time.
 
-### Chunk 0: Planning (≈1 h)
+### Chunk 0: Planning (≈1 h, done)
 - **0.1** `docs: add project plan and contributor guide`. Accept: `docs/PLAN.md` and `CLAUDE.md` exist. Checks: files present; no AI-authorship text.
 - *Manual steps for Raghav:* create the public GitHub repo `raghavsingla2007/raft-kv` (no README/license/gitignore, to avoid a conflicting first commit); `git remote add origin …`; run `bash /tmp/commit-chunk-0.sh`; push; answer the decisions listed in the chunk-0 summary.
 
-### Chunk 1: Scaffolding, simulator skeleton, leader election (≈5 h)
-- **1.1** `build: initialize go module, Makefile and check script`. go.mod (`go 1.27`), LICENSE (MIT), `.gitignore`, `Makefile` (`check`, `test`, `chaos-smoke`, `chaos`, `lint`), `scripts/check.sh`, `scripts/check-core-purity.sh`. Accept: `make check` green on the empty module. Checks: check.
-- **1.2** `ci: add workflow running the check suite`. Accept: `ci.yml` valid; same steps as `make check`. Checks: check (+ green on GitHub after push).
-- **1.3** `feat(raft): add core types, Node skeleton and Ready/Advance contract`. Accept: `Tick/Step/Propose/Ready/Advance/Status` compile; purity script passes. Checks: check.
-- **1.4** `feat(storage): add Storage interface and MemStorage with crash model`. Accept: unit tests for both crash modes, including "unsynced lost". Checks: check.
-- **1.5** `feat(sim): add event loop, virtual clock, SimNet and seeded RNG`. Accept: heap ordered by (time, seq); directed link matrix; delay/loss/dup; trace hasher. Checks: check.
+### Chunk 1: Planning fixes, scaffolding, simulator skeleton, leader election (≈7 h)
+- **1.0** `docs: refine plan after review`. Decisions D1–D9 recorded; simulated disk latency (§4.2, §4.6, §7.2, §7.3, P20); invariants on externally visible state (§7.5); stale sessions (§5.2, P21); pure client state machine (§5.5, §7.2); no pipelining in the core path (§4.5); real-server timing (§4.5, §8); Go-based purity checker (§4.1); determinism scope (§7.2); Porcupine unknown ops (§7.4); playground memory (§9.1, §16); this re-chunked roadmap; CLAUDE.md summary format. Accept: PLAN.md and CLAUDE.md consistent; no AI-authorship text. Checks: files present.
+- **1.1** `build: initialize go module, Makefile and check script`. go.mod (`go 1.27`), LICENSE (MIT), `.gitignore`, `Makefile` (`check`, `test`, `chaos-smoke`, `chaos`, `lint`, `purity`), `scripts/check.sh` (explicit `SKIP` lines for steps that don't apply yet), purity checker `scripts/purity` with its own tests (§4.1). Accept: `make check` green on the empty module. Checks: check.
+- **1.2** `ci: add workflow running the check suite`. Accept: `ci.yml` valid; same steps as `make check`; only official `actions/*`; staticcheck installed with `go install` at the §12 pin. Checks: check (+ green on GitHub after push).
+- **1.3** `feat(raft): add core types, Node skeleton and Ready/Advance contract`. Accept: `Tick/Step/Propose/Ready/Advance/Status` compile; one Ready outstanding at a time (§4.2); purity checker passes. Checks: check.
+- **1.4** `feat(storage): add Storage interface and MemStorage with crash model`. Accept: pending/durable layers with sync completion as a separate call (§4.6); unit tests for both crash modes, including "crash between Save and sync completion loses the pending writes". Checks: check.
+- **1.5** `feat(sim): add event loop, virtual clock, SimNet and seeded RNG`. Accept: single goroutine; heap ordered by (time, seq); sync-complete events; directed link matrix; delay/loss/dup; one PCG master RNG; trace hasher. Checks: check.
 - **1.6** `feat(raft): implement leader election with randomized timeouts`. Accept: §5.2 / §5.4.1 rules; unit tests for vote granting, up-to-date check, step-down on higher term, timer reset rules (P4, P5, P6, P11, P13). Checks: check.
-- **1.7** `test(sim): add election scenarios, election-safety invariant and determinism test`. Accept: a leader is elected in all of 200 seeds; isolate leader → new leader; `TestDeterminism` passes. Checks: check.
-- *Manual:* approve the linter (default staticcheck, installed with `go install honnef.co/go/tools/cmd/staticcheck@<pinned>`); push and confirm Actions runs.
+- **1.7** `test(sim): add election scenarios, election-safety invariant and determinism test`. Accept: a leader is elected in all of 200 seeds; isolate leader → new leader; Election Safety checked after every step; `TestDeterminism` passes for 20 seeds × 2 profiles. Checks: check.
+- *Manual:* push and confirm Actions runs.
 
-### Chunk 2: Log replication, commit, apply, crash/restart in sim (≈5 h)
-- **2.1** `feat(raft): replicate log entries with AppendEntries consistency check`. Accept: §5.3 rules; no truncation on match (P8); heartbeats share the path (P12). Checks: check.
+### Chunk 2: Log replication, commit, apply, persistence, invariants, crash/restart in sim (≈5 h)
+- **2.1** `feat(raft): replicate log entries with AppendEntries consistency check`. Accept: §5.3 rules; one batch in flight per follower, next batch on success or heartbeat (§4.5, no pipelining); no truncation on match (P8); heartbeats share the path (P12). Checks: check.
 - **2.2** `feat(raft): add conflict term/index fast backup`. Accept: unit tests for too-short logs, conflicting terms, leader with/without conflictTerm. Checks: check.
 - **2.3** `feat(raft): commit only current-term entries and emit committed entries in order`. Accept: §5.4.2; leader no-op; self-counting only after persistence; `TestFigure8` (P3); follower min rule (P9). Checks: check.
-- **2.4** `feat(raft): enforce persistence ordering through Ready`. Accept: MemStorage asserts no message leaves before its state is synced (P20); P1/P2 unit tests. Checks: check.
-- **2.5** `test(sim): check Figure 3 safety invariants after every step`. Accept: all §7.5 invariants implemented, with a unit test per invariant using a hand-built violating state. Checks: check.
-- **2.6** `feat(sim): add crash and restart with durable state`. Accept: crash/restart scenarios pass all invariants over 200 seeds; stale-reply tests (P7). Checks: check.
+- **2.4** `feat(raft): enforce persistence ordering through Ready`. Accept: the sim driver releases messages only at sync completion and a contract test asserts no message leaves while its Ready is pending (P20); P1/P2 unit tests. Checks: check.
+- **2.5** `test(sim): check Figure 3 safety invariants after every step`. Accept: all §7.5 invariants implemented (term and vote checks based on sent messages), with a unit test per invariant using a hand-built violating state. Checks: check.
+- **2.6** `feat(sim): add crash and restart with durable state`. Accept: crash/restart scenarios, including crashes between `Save` and sync completion in both crash modes, pass all invariants over 200 seeds; stale-reply tests (P7). Checks: check.
 
-### Chunk 3: KV, sessions, chaos, Porcupine (≈6 h)
-- **3.1** `feat(kv): add state machine with Get/Put/Delete and session dedup`. Accept: deterministic codec; dedup tests (retry returns cached result). Checks: check.
-- **3.2** `feat(client): add retry and leader-redirect logic over a transport interface`. Accept: fake-server tests for redirect, backoff and same-seq retry. Checks: check.
-- **3.3** `feat(sim): add simulated clients and history recording`. Accept: unknown-outcome ops recorded with return = +∞. Checks: check.
-- **3.4** `build(deps): add porcupine`, then `feat(lincheck): add partitioned KV model with timeout classification`. Accept: a known-bad history → violation; a known-good one → OK; tiny timeout → UNKNOWN (not pass). Checks: check. *(Needs approval; may be split into two commits.)*
-- **3.5** `feat(sim): add nemesis with crashes, partitions and network faults`. Accept: all faults in §7.3; heal/settle phases; result categories; one-line repro; `cmd/raftkv-sim`. Checks: check.
-- **3.6** `test(sim): add chaos smoke run to the check suite`. Accept: 50 seeds pass, runtime measured and written into §7.8. Checks: check.
-- **3.7** `test(sim): add raftbugs mutation knobs and harness self-test`. Accept: every knob in §7.6 is caught within the configured seeds. Checks: check + `go test -tags raftbugs ./internal/sim/...`.
-- **3.8** `ci: add nightly 1000-seed chaos workflow with failure artifacts`. Checks: check.
-- **3.9** run `make chaos SEEDS=1000` locally; every bug found → `fix(raft|kv|sim): <root cause>` + `TestRegression_<Name>`. Accept: 1,000/1,000 PASS, 0 UNKNOWN; result file saved. Checks: check.
+### Chunk 3: KV, sessions, client state machine, sim clients, Porcupine (≈3.5 h)
+- **3.1** `feat(kv): add state machine with Get/Put/Delete and session dedup`. Accept: deterministic codec; dedup tests (`Seq == LastSeq` → cached result; `Seq < LastSeq` → `ErrStale`, not executed, P21). Checks: check.
+- **3.2** `feat(client): add retry and leader-redirect logic over a transport interface`. Accept: the logic lives in the pure state machine `internal/client/clientsm` (§5.5), covered by the purity checker; scripted-input tests for redirect, backoff, same-seq retry and deadline → `Unknown`. Checks: check.
+- **3.3** `feat(sim): add simulated clients and history recording`. Accept: sim clients drive `clientsm` from the event loop; unknown Gets dropped, unknown Put/Delete recorded with return = +∞ (§7.4). Checks: check.
+- **3.4** `build(deps): add porcupine`, then `feat(lincheck): add partitioned KV model with timeout classification`. Accept: a known-bad history → violation; a known-good one → OK; unknown writes accept any output; tiny timeout → UNKNOWN (not pass). Checks: check. *(May be split into two commits.)*
 
-### Chunk 4: WAL and snapshots (≈5 h)
-- **4.1** `feat(storage): add file-backed WAL with CRC32C records and torn-write recovery`. Accept: every-offset truncation test; mid-log bit-flip → corruption error (P19); dir fsync on segment create. Checks: check.
-- **4.2** `feat(kv): add deterministic snapshot codec including session table`. Accept: round trip; byte-identical across replicas (P14). Checks: check.
-- **4.3** `feat(raft): add log compaction and InstallSnapshot`. Accept: Fig. 13 rules incl. rule 6 suffix retention; old snapshot ignored (P18). Checks: check.
-- **4.4** `test(sim): add snapshot-heavy chaos profile`. Accept: threshold 20; lagging followers catch up via snapshot; 1,000 seeds pass for this profile. Checks: check.
-- **4.5** `feat(storage): persist snapshots atomically and compact WAL segments`. Accept: crash between rename and delete recovers correctly. Checks: check.
+### Chunk 4: Fault injection, chaos smoke, mutation self-test, nightly, 1,000 seeds (≈4 h)
+- **4.1** `feat(sim): add nemesis with crashes, partitions and network faults`. Accept: all faults in §7.3 (including disk weather and a duplicate-heavy profile); heal/settle phases; result categories; one-line repro with commit and Go version; `cmd/raftkv-sim`. Checks: check.
+- **4.2** `test(sim): add chaos smoke run to the check suite`. Accept: 50 seeds pass, runtime measured and written into §7.8. Checks: check.
+- **4.3** `test(sim): add raftbugs mutation knobs and harness self-test`. Accept: every knob in §7.6, plus sim `fsync=off`, is caught within the configured seeds. Checks: check + `go test -tags raftbugs ./internal/sim/...`.
+- **4.4** `ci: add nightly 1000-seed chaos workflow with failure artifacts`. Accept: fails on any non-PASS including UNKNOWN (D5). Checks: check.
+- **4.5** run `make chaos SEEDS=1000` locally; every bug found → `fix(raft|kv|sim): <root cause>` + `TestRegression_<Name>`. Accept: 1,000/1,000 PASS, 0 UNKNOWN; result file saved. Checks: check.
+- **Checkpoint after chunk 4:** compare the time actually spent on chunks 1–4 with their estimates (≈19.5 h). If behind, apply the cut list (§16) from the top until the remaining estimate fits the remaining budget, and record the cuts here.
 
-### Chunk 5: gRPC transport, server, CLI (≈5 h)
-- **5.1** `build(deps): add grpc and protobuf with generated raftkv service`. Accept: `make proto` regenerates identical files. Checks: check.
-- **5.2** `feat(transport): add gRPC peer transport with raft message conversion`. Accept: round-trip conversion tests for every message type. Checks: check.
-- **5.3** `feat(server): add server driver with Ready loop, WAL and request waiters`. Accept: waiter semantics (P15); leadership loss fails waiters. Checks: check.
-- **5.4** `feat(cmd): add raftkv-server binary`. Accept: flags for id, peers, data dir, tick, election ticks, fsync (UNSAFE label). Checks: check.
-- **5.5** `feat(cmd): add raftkv CLI with put, get, delete and status`. Accept: status shows role, term, leader, commit index. Checks: check.
-- **5.6** `test(server): add 3-node localhost integration test`. Accept: write → kill leader → write succeeds → restart → data intact; deadline-based assertions only. Checks: check.
+### Chunk 5: File WAL, gRPC transport, server, CLI (≈7 h)
+- **5.1** `feat(storage): add file-backed WAL with CRC32C records and torn-write recovery`. Accept: every-offset truncation test; mid-log bit-flip → corruption error (P19); dir fsync on segment create; `Save` skipped when a Ready has nothing to persist. Checks: check.
+- **5.2** `build(deps): add grpc and protobuf with generated raftkv service`. Accept: `make proto` regenerates identical files (D2: generated code committed). Checks: check.
+- **5.3** `feat(transport): add gRPC peer transport with raft message conversion`. Accept: round-trip conversion tests for every message type. Checks: check.
+- **5.4** `feat(server): add server driver with Ready loop, WAL and request waiters`. Accept: waiter semantics (P15); leadership loss fails waiters; blocking fsync before messages (§4.2). Checks: check.
+- **5.5** `feat(cmd): add raftkv-server binary`. Accept: flags for id, peers, data dir, tick, election ticks (default 15, D9), fsync (UNSAFE label). Checks: check.
+- **5.6** `feat(cmd): add raftkv CLI with put, get, delete and status`. Accept: status shows role, term, leader, commit index; the CLI drives `clientsm` through `internal/client`. Checks: check.
+- **5.7** `test(server): add 3-node localhost integration test`. Accept: write → kill leader → write succeeds → restart → data intact; deadline-based assertions only. Checks: check.
+- *Manual:* Raghav installs `protoc` (`brew install protobuf`) before this chunk.
 
-### Chunk 6: Benchmarks and docker demo (≈4 h)
+### Chunk 6: Benchmarks, failover, docker demo, optional pipelining and ReadIndex (≈7.5 h; ≈4 h without the optional tasks)
 - **6.1** `feat(bench): add closed-loop benchmark client with latency recorder`. Checks: check.
-- **6.2** `feat(bench): add results writer with host and config metadata`. Accept: JSON schema in §8. Checks: check.
+- **6.2** `feat(bench): add results writer with host and config metadata`. Accept: JSON schema in §8, including `elections_during_run`. Checks: check.
 - **6.3** `perf: add bench script for a 5-process localhost cluster`. Accept: `make bench` writes results files. Checks: check.
-- **6.4** `perf: add failover measurement for real cluster and simulator`. Accept: `make failover` and `make sim-failover` write results. Checks: check.
-- **6.5** `build: add Dockerfile and 5-node docker compose cluster`. Checks: check + `docker compose config`.
-- **6.6** `feat(deploy): add kill-leader demo script`. Accept: shows the old leader, kills it, shows the new leader and a successful write. Checks: check.
-- **6.7** `docs: record benchmark results`. Accept: results files committed; numbers come only from them.
+- **6.4** `perf: add failover measurement for real cluster and simulator`. Accept: `make failover` and `make sim-failover` write results, including elections per trial. Checks: check.
+- **6.5** *(optional)* `perf(raft): pipeline appends with MaxInflightMsgs`. Done only if benchmarks show the single-batch path is the bottleneck. Accept: before/after results files; full 1,000-seed chaos rerun passes (0 non-PASS). Checks: check.
+- **6.6** *(optional)* `feat(raft): add ReadIndex for linearizable reads without log writes`. Accept: P16, P17 tests; chaos 1,000 seeds pass with reads via ReadIndex. Checks: check.
+- **6.7** *(optional, with 6.6)* `perf: benchmark ReadIndex reads against log reads`. Checks: check.
+- **6.8** `build: add Dockerfile and 5-node docker compose cluster`. Checks: check + `docker compose config`.
+- **6.9** `feat(deploy): add kill-leader demo script`. Accept: shows the old leader, kills it, shows the new leader and a successful write. Checks: check.
+- **6.10** `docs: record benchmark results`. Accept: results files committed; numbers come only from them.
 - *Manual:* Docker Desktop running; for benchmarks, laptop plugged in and heavy apps closed.
 
-### Chunk 7: Playground (≈6 h)
-- **7.1** `feat(playground): add real-time stepper over the simulated cluster`. Checks: check.
-- **7.2** `feat(playground): add HTTP API, SSE stream and rate limits`. Accept: handler tests for clamping, limits, connection caps. Checks: check.
-- **7.3** `feat(playground): add windowed linearizability checking`. Accept: fresh namespace per window; skipped/unknown counted; a bug knob produces a violation. Checks: check.
-- **7.4** `feat(web): add embedded playground UI`. Checks: check + manual smoke via `make playground`.
-- **7.5** `build: add Render blueprint and playground Docker target`. Checks: check.
-- **7.6** `ci: deploy playground to Render via deploy hook after green CI`. Checks: check.
-- **7.7** `test(playground): add soak test`. Accept: 1 h local soak; RSS recorded. Checks: check.
+### Chunk 7: Snapshots and log compaction (≈3.5 h)
+- **7.1** `feat(kv): add deterministic snapshot codec including session table`. Accept: round trip; byte-identical across replicas (P14). Checks: check.
+- **7.2** `feat(raft): add log compaction and InstallSnapshot`. Accept: Fig. 13 rules incl. rule 6 suffix retention; old snapshot ignored (P18). Checks: check.
+- **7.3** `test(sim): add snapshot-heavy chaos profile`. Accept: threshold 20; lagging followers catch up via snapshot; invariants handle compacted prefixes (§7.5); 1,000 seeds pass for this profile. Checks: check.
+- **7.4** `feat(storage): persist snapshots atomically and compact WAL segments`. Accept: crash between rename and delete recovers correctly. Checks: check.
+
+### Chunk 8: Playground (≈6 h)
+- **8.1** `feat(playground): add real-time stepper over the simulated cluster`. Accept: snapshots enabled with a small threshold (§9.1); if chunk 7 was cut, the periodic auto-reset instead. Checks: check.
+- **8.2** `feat(playground): add HTTP API, SSE stream and rate limits`. Accept: handler tests for clamping, limits, connection caps. Checks: check.
+- **8.3** `feat(playground): add windowed linearizability checking`. Accept: fresh namespace per window; skipped/unknown counted; a bug knob produces a violation. Checks: check.
+- **8.4** `feat(web): add embedded playground UI`. Checks: check + manual smoke via `make playground`.
+- **8.5** `build: add Render blueprint and playground Docker target`. Checks: check.
+- **8.6** `ci: deploy playground to Render via deploy hook after green CI`. Checks: check.
+- **8.7** `test(playground): add soak test`. Accept: 1 h local soak; RSS recorded. Checks: check.
 - *Manual:* Render account (GitHub sign-in), new Web Service from the repo (Docker, free type, auto-deploy **off**), copy the Deploy Hook URL into GitHub secret `RENDER_DEPLOY_HOOK_URL`, verify no card was requested, push.
 
-### Chunk 8: ReadIndex (optional extra, ≈2 h)
-- **8.1** `feat(raft): add ReadIndex for linearizable reads without log writes`. Accept: P16, P17 tests; chaos 1,000 seeds pass with reads via ReadIndex. Checks: check.
-- **8.2** `perf: benchmark ReadIndex reads against log reads`. Checks: check.
+### Chunk 9: Final benchmarks and deliverables (≈5 h)
+- **9.1** `perf: rerun benchmarks on the final build`. Accept: every §15 number regenerated from the final commit; results files committed.
+- **9.2** `docs: write README with architecture and measured results`.
+- **9.3** `docs: add LaTeX interview guide`. Content: design decisions, invariants, safety arguments, likely questions with answers, failure modes found and fixed (from regression tests).
+- **9.4** `docs: add resume bullets linked to reproducing commands`.
+- *Manual:* install tectonic (`brew install tectonic`, D7); compile; copy bullets into the resume.
 
-### Chunk 9: Final deliverables (≈4 h)
-- **9.1** `docs: write README with architecture and measured results`.
-- **9.2** `docs: add LaTeX interview guide`. Content: design decisions, invariants, safety arguments, likely questions with answers, failure modes found and fixed (from regression tests).
-- **9.3** `docs: add resume bullets linked to reproducing commands`.
-- *Manual:* choose the LaTeX route (tectonic via brew vs Overleaf); compile; copy bullets into the resume.
-
-**Total: ≈43 h including optional chunk 8 (≈41 h without it).** Against a 3–4 day budget that requires about 10 focused hours a day. See the cut list.
+**Total (chunks 1–9): ≈48.5 h including the optional tasks 6.5–6.7 (≈45 h without them).** All figures are plan-time estimates. Against a 3–4 day budget that requires 11–12 focused hours a day, so the chunk-4 checkpoint and the cut list matter. Every chunk summary reports elapsed time against its estimate.
 
 ---
 
@@ -748,28 +821,31 @@ Every task lists its commit message, acceptance criteria and checks. "check" = `
 | Metric | Command | Output file |
 |---|---|---|
 | Write throughput (ops/s), fsync on, C=32 | `make bench WORKLOAD=write CLIENTS=32` | `bench/results/<date>-write-c32-fsyncon.json` |
-| Write p50 / p99 latency | same | same |
+| Write p50 / p99 latency, elections during the run | same | same |
 | Read (log) throughput, p50 / p99 | `make bench WORKLOAD=read-log CLIENTS=32` | `bench/results/<date>-read-log-c32-fsyncon.json` |
-| Read (ReadIndex) throughput, p50 / p99 | `make bench WORKLOAD=read-index CLIENTS=32` | `bench/results/<date>-read-index-c32-fsyncon.json` |
-| Failover (real), median / p90 / max, N=30 | `make failover TRIALS=30` | `bench/results/<date>-failover.json` |
+| Read (ReadIndex) throughput, p50 / p99 (only if task 6.6 is done) | `make bench WORKLOAD=read-index CLIENTS=32` | `bench/results/<date>-read-index-c32-fsyncon.json` |
+| Failover (real), median / p90 / max, elections per trial, N=30, `ElectionTicks` recorded | `make failover TRIALS=30` | `bench/results/<date>-failover.json` |
 | Failover (sim), median / p99 over 1,000 seeds | `make sim-failover SEEDS=1000` | `bench/results/<date>-sim-failover.json` |
 | Chaos seeds passed / run (by category) | `make chaos SEEDS=1000 PROFILE=chaos` | `bench/results/<date>-chaos-chaos.json` |
 | Snapshot chaos seeds passed | `make chaos SEEDS=1000 PROFILE=snapshot` | `bench/results/<date>-chaos-snapshot.json` |
 | Mutation bugs caught / injected | `make harness-selftest` | `bench/results/<date>-selftest.json` |
 | Bugs found by chaos and fixed | `ls testdata/seeds/` | `testdata/seeds/*.txt` |
-| Test count | `make test-count` | `bench/results/<date>-testcount.txt` |
+| Test count (top-level tests and subtests separately, from `go test -json`) | `make test-count` | `bench/results/<date>-testcount.txt` |
 
 ---
 
 ## 16. Cut list (drop in this order)
 
-1. Chunk 8 ReadIndex (reads stay via the log, which is still linearizable).
-2. Playground "export repro" button, arrow animation and custom link editor (presets only).
-3. Sim failover distribution (keep the real-cluster failover).
-4. Benchmark concurrency sweep (keep C=32 only) and the mixed workload.
-5. Docker compose demo (the local `scripts/cluster.sh` covers the demo).
-6. WAL segment rotation (single file, rewritten on compaction).
-7. Playground windowed Porcupine (show invariants only), **only as a last resort**, since the honest badge is a headline feature.
+1. Optional pipelining (task 6.5): the single-batch replication path stays.
+2. Optional ReadIndex (tasks 6.6–6.7): reads stay via the log, which is still linearizable.
+3. Playground extras: "export repro" button, arrow animation and custom link editor (presets only).
+4. Sim failover distribution (keep the real-cluster failover).
+5. Benchmark concurrency sweep (keep C=32 only) and the mixed workload.
+6. Docker compose demo (the local `scripts/cluster.sh` covers the demo).
+7. WAL segment rotation (single file, rewritten on compaction).
+8. Playground windowed Porcupine (show invariants only), **last**, since the honest badge is a headline feature.
+
+**Snapshots (chunk 7) are not on the list by themselves.** They can be cut only together with switching the playground to the automatic periodic reset (§9.1), because without snapshots or the reset the playground's log grows by ≈2.6 M entries/day. Cutting them also drops the snapshot rows of §15 and P14/P18 coverage, which must be stated in the README.
 
 Never cut: Fig. 2 correctness, persistence ordering, invariants, Porcupine in chaos, determinism test, honest result labelling.
 
@@ -779,6 +855,7 @@ Never cut: Fig. 2 correctness, persistence ordering, invariants, Porcupine in ch
 
 - Membership changes (single-server changes, [Thesis] §4) with chaos coverage.
 - Leader parallel fsync ([Thesis] §10.2.1) and batching tuned per load.
+- Append pipelining (`MaxInflightMsgs`), if optional task 6.5 is not done or shows no benefit.
 - Chunked InstallSnapshot and streaming snapshot transfer.
 - PreVote and CheckQuorum ([Thesis] §9.6) to stop partitioned nodes from disrupting the cluster; the chaos harness can measure the effect (term inflation).
 - Session expiry driven by the log.

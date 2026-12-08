@@ -87,7 +87,10 @@ type Sim struct {
 	inv     *invariants.Checker
 	persist *persistChecker
 	onSend  func(now int64, m raft.Message)
-	onApply func(now int64, id raft.ID, ents []raft.Entry)
+	// onDeliver, if set (tests only), sees every message delivered to a
+	// running node, with the recipient's status just before it steps it.
+	onDeliver func(now int64, m raft.Message, to raft.Status)
+	onApply   func(now int64, id raft.ID, ents []raft.Entry)
 
 	clients    []*simClient
 	work       Workload
@@ -528,6 +531,9 @@ func (s *Sim) process(e *event) {
 			s.record(e, e.node, &e.msg) // dropped at delivery
 			return
 		}
+		if s.onDeliver != nil {
+			s.onDeliver(s.now, e.msg, nd.rn.Status())
+		}
 		if err := nd.rn.Step(e.msg); err != nil {
 			s.fail(err)
 			return
@@ -706,7 +712,7 @@ func (s *Sim) record(e *event, node int, m *raft.Message) {
 		for _, v := range []uint64{
 			uint64(m.From), uint64(m.To), m.Term, m.LastLogIndex, m.LastLogTerm,
 			m.PrevLogIndex, m.PrevLogTerm, uint64(len(m.Entries)), m.LeaderCommit,
-			m.MatchIndex, m.ConflictIndex, m.ConflictTerm,
+			m.MatchIndex, m.ConflictIndex, m.ConflictTerm, m.RejectIndex,
 		} {
 			b = binary.LittleEndian.AppendUint64(b, v)
 		}

@@ -144,7 +144,9 @@ func (n *Node) stepTerm(m Message) bool {
 		case MsgVote:
 			n.send(Message{Type: MsgVoteResp, To: m.From, VoteGranted: false})
 		case MsgApp:
-			n.send(Message{Type: MsgAppResp, To: m.From, Success: false})
+			// No conflict position: the reply only carries our term, so
+			// that the sender steps down.
+			n.send(Message{Type: MsgAppResp, To: m.From, Success: false, RejectIndex: m.PrevLogIndex})
 		case MsgSnap:
 			n.send(Message{Type: MsgSnapResp, To: m.From})
 		}

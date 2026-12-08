@@ -190,12 +190,13 @@ func (n *Node) handleApp(m Message) {
 	// term instead of one per entry.
 	if m.PrevLogIndex > n.log.lastIndex() {
 		// Our log is too short: resume right after our last entry.
-		n.send(Message{Type: MsgAppResp, To: m.From, Success: false, ConflictIndex: n.log.lastIndex() + 1})
+		n.send(Message{Type: MsgAppResp, To: m.From, Success: false, RejectIndex: m.PrevLogIndex,
+			ConflictIndex: n.log.lastIndex() + 1})
 		return
 	}
 	if t, _ := n.log.term(m.PrevLogIndex); t != m.PrevLogTerm {
 		// Report the conflicting term and the first index we hold of it.
-		n.send(Message{Type: MsgAppResp, To: m.From, Success: false,
+		n.send(Message{Type: MsgAppResp, To: m.From, Success: false, RejectIndex: m.PrevLogIndex,
 			ConflictTerm: t, ConflictIndex: n.log.firstIndexOfTerm(t, m.PrevLogIndex)})
 		return
 	}
@@ -273,6 +274,15 @@ func (n *Node) handleAppResp(m Message) error {
 		if pr.next <= n.log.lastIndex() {
 			n.sendAppend(i)
 		}
+		return nil
+	}
+	// A reject counts only if it answers the current probe: it rejects the
+	// append at nextIndex-1 and carries a conflict position. A reordered or
+	// duplicated reject of an earlier probe, or the reply to an append we
+	// sent in an earlier term (it carries no conflict position, only the
+	// sender's term), is stale: acting on it would move nextIndex back for
+	// nothing, down to matchIndex+1, which is 1 for a new leader (P7).
+	if (m.ConflictIndex == 0 || m.RejectIndex != pr.next-1) && !n.cfg.Bugs.acceptStaleReplies() {
 		return nil
 	}
 	// Rejected: move nextIndex back with fast backup (end of §5.3) and try

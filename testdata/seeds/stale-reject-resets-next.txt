@@ -1,0 +1,15 @@
+# Chaos run (cmd/raftkv-sim, task 4.3): dup-heavy seed 267 ended in
+# LIVENESS_FAILURE without any injected bug. Node 1, leader of term 73,
+# received from node 2 a reject that answered a delayed MsgApp node 1 had
+# sent as leader of an earlier term: a follower answers an append of an
+# earlier term with a reject in its own current term (73) and no conflict
+# position. Node 1 took it as a reject of its own probe, and fast backup
+# with ConflictIndex 0 moved nextIndex[2] to matchIndex+1 = 1, so node 2
+# was re-sent the whole log in batches of 4 and could not catch up within
+# the settle budget. Duplicated rejects also each moved nextIndex back
+# again. Root cause: a reject did not say which append it rejected.
+# kind=impl: a bug in internal/raft. Replayed by
+# TestRegression_StaleRejectResetsNextIndex.
+seed=267
+profile=dup-heavy
+kind=impl

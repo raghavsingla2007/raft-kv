@@ -381,9 +381,9 @@ func TestAppend_AlreadyHeldEntriesNeedNoWrite(t *testing.T) {
 	}
 }
 
-// TestLeader_RejectBacksUpButNotBelowMatch: a reject moves nextIndex back
-// and resends at once, but nextIndex never drops below matchIndex+1, even
-// for a stale reject (P7).
+// TestLeader_RejectBacksUpButNotBelowMatch: a reject of the current probe
+// moves nextIndex back and resends at once, but nextIndex never drops below
+// matchIndex+1, even when the conflict position is below it (P7).
 func TestLeader_RejectBacksUpButNotBelowMatch(t *testing.T) {
 	n := newTestNode(t, 1, 3)
 	forceLeader(n, 1)
@@ -398,7 +398,7 @@ func TestLeader_RejectBacksUpButNotBelowMatch(t *testing.T) {
 	pr := &n.prs[1]
 	pr.next = 5 // as if optimistic probing had moved it ahead
 	for range 5 {
-		mustStep(t, n, Message{Type: MsgAppResp, From: 2, To: 1, Term: 1, Success: false})
+		mustStep(t, n, Message{Type: MsgAppResp, From: 2, To: 1, Term: 1, Success: false, RejectIndex: pr.next - 1, ConflictIndex: 1})
 		apps := appsTo(takeMessages(n), 2)
 		if len(apps) != 1 {
 			t.Fatalf("a reject sent %d appends, want 1", len(apps))
@@ -502,6 +502,9 @@ func TestFastBackup_FollowerReportsConflict(t *testing.T) {
 			if resp.ConflictIndex != tt.wantConflictI || resp.ConflictTerm != tt.wantConflictT {
 				t.Fatalf("conflict = (index %d, term %d), want (%d, %d)", resp.ConflictIndex, resp.ConflictTerm, tt.wantConflictI, tt.wantConflictT)
 			}
+			if resp.RejectIndex != tt.prevIndex {
+				t.Fatalf("RejectIndex = %d, want the rejected PrevLogIndex %d", resp.RejectIndex, tt.prevIndex)
+			}
 			if got := termsOf(n); !slices.Equal(got, base) {
 				t.Fatalf("a rejected append changed the log to %v", got)
 			}
@@ -528,8 +531,8 @@ func TestFastBackup_LeaderMovesNextIndex(t *testing.T) {
 		{"conflicting term absent from the leader", 0, 8, 3, 3, 3},
 		{"conflicting term absent, below a later term", 0, 6, 5, 3, 5},
 		{"never below match+1", 5, 8, 2, 2, 6},
-		{"never below match+1 for a stale reject", 5, 8, 1, 0, 6},
-		{"a stale reject still moves next back", 0, 4, 6, 4, 3},
+		{"never below match+1 for a conflict below match", 5, 8, 1, 0, 6},
+		{"a conflict index past nextIndex still moves next back", 0, 4, 6, 4, 3},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -545,7 +548,7 @@ func TestFastBackup_LeaderMovesNextIndex(t *testing.T) {
 			// Indices beyond the original log (an entry the election may
 			// have appended) do not change the expectations.
 			pr.match, pr.next = tt.match, min(tt.next, last+1)
-			mustStep(t, n, Message{Type: MsgAppResp, From: 2, To: 1, Term: 5, ConflictIndex: tt.conflictI, ConflictTerm: tt.conflictT})
+			mustStep(t, n, Message{Type: MsgAppResp, From: 2, To: 1, Term: 5, RejectIndex: pr.next - 1, ConflictIndex: tt.conflictI, ConflictTerm: tt.conflictT})
 			if pr.next != tt.wantNext {
 				t.Fatalf("nextIndex = %d, want %d", pr.next, tt.wantNext)
 			}
@@ -679,4 +682,75 @@ func TestStaleReplies(t *testing.T) {
 			t.Fatalf("match = %d after a term-2 reply in term 4, want 0", pr.match)
 		}
 	})
+}
+
+// TestLeader_StaleRejectsAreIgnored: a reject moves nextIndex back only if
+// it answers the current probe (RejectIndex == nextIndex-1) and carries a
+// conflict position. A reordered or duplicated reject of an earlier probe,
+// and the reply to an append the leader sent in an earlier term (no
+// conflict position), change nothing and send nothing (P7). Before this
+// rule, the latter reset a new leader's nextIndex to 1
+// (TestRegression_StaleRejectResetsNextIndex in internal/sim).
+func TestLeader_StaleRejectsAreIgnored(t *testing.T) {
+	tests := []struct {
+		name string
+		// reject builds the reject from the follower's current nextIndex.
+		reject func(next uint64) Message
+	}{
+		{"reject of an earlier probe", func(next uint64) Message {
+			return Message{RejectIndex: next + 2, ConflictIndex: 3}
+		}},
+		{"reply to an append of an earlier term", func(next uint64) Message {
+			return Message{RejectIndex: next - 1}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n, err := NewNode(testConfig(1, 3), RestoredState{HardState: HardState{Term: 4}, Entries: logOf(1, 1, 2, 3, 3, 3)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			n.vote = 1
+			n.becomeLeader()
+			takeMessages(n)
+			pr := &n.prs[1]
+			before := *pr
+			m := tt.reject(pr.next)
+			m.Type, m.From, m.To, m.Term = MsgAppResp, 2, 1, 4
+			mustStep(t, n, m)
+			if *pr != before {
+				t.Fatalf("progress %+v -> %+v after a stale reject", before, *pr)
+			}
+			if apps := appsTo(takeMessages(n), 2); len(apps) != 0 {
+				t.Fatalf("a stale reject sent %+v", apps)
+			}
+		})
+	}
+	// A duplicated reject moves nextIndex back once.
+	n, err := NewNode(testConfig(1, 3), RestoredState{HardState: HardState{Term: 4}, Entries: logOf(1, 1, 2, 3, 3, 3)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.vote = 1
+	n.becomeLeader()
+	takeMessages(n)
+	pr := &n.prs[1]
+	rej := Message{Type: MsgAppResp, From: 2, To: 1, Term: 4, RejectIndex: pr.next - 1, ConflictIndex: 5}
+	mustStep(t, n, rej)
+	next := pr.next
+	mustStep(t, n, rej)
+	if next != 5 || pr.next != next {
+		t.Fatalf("nextIndex %d after the reject, %d after its duplicate; want 5 both times", next, pr.next)
+	}
+}
+
+// TestFollower_RejectOfAnEarlierTermHasNoConflictPosition: an append of an
+// earlier term is rejected with the follower's term and no conflict
+// position, so that its sender steps down and no leader backs up on it.
+func TestFollower_RejectOfAnEarlierTermHasNoConflictPosition(t *testing.T) {
+	n := newFollower(t, 5, logOf(1, 2, 5))
+	resp := appReply(t, n, Message{From: 2, Term: 4, PrevLogIndex: 3, PrevLogTerm: 5})
+	if resp.Success || resp.Term != 5 || resp.ConflictIndex != 0 || resp.ConflictTerm != 0 || resp.RejectIndex != 3 {
+		t.Fatalf("reply %+v, want a reject in term 5 with RejectIndex 3 and no conflict position", resp)
+	}
 }

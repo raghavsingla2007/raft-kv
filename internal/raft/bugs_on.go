@@ -19,8 +19,8 @@ type Bugs struct {
 	// long, ignoring the last term (P4).
 	NaiveUpToDate bool
 	// AcceptStaleReplies processes MsgVoteResp and MsgAppResp of earlier
-	// terms as if they were current, and lets a reply move matchIndex
-	// backwards (P7).
+	// terms as if they were current, acts on rejects that do not answer
+	// the current probe, and lets a reply move matchIndex backwards (P7).
 	AcceptStaleReplies bool
 	// AlwaysTruncate makes a follower drop its log after PrevLogIndex on
 	// every MsgApp that carries entries, even where they match (P8).

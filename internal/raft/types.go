@@ -143,11 +143,15 @@ type Message struct {
 	LeaderCommit uint64
 
 	// MsgAppResp. MatchIndex echoes PrevLogIndex+len(Entries) of the request;
-	// ConflictIndex/ConflictTerm drive fast backup (end of §5.3).
+	// ConflictIndex/ConflictTerm drive fast backup (end of §5.3). A reject
+	// echoes the request's PrevLogIndex in RejectIndex, so the leader can
+	// tell whether it answers its current probe. A reject of an append of
+	// an earlier term carries no conflict position (ConflictIndex 0).
 	Success       bool
 	MatchIndex    uint64
 	ConflictIndex uint64
 	ConflictTerm  uint64
+	RejectIndex   uint64
 
 	// MsgSnap.
 	Snapshot *Snapshot

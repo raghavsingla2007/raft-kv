@@ -2,14 +2,17 @@
 # Found as seed 239 by a 3,000-seed sweep in task 2.6 (the run described
 # below). Task 3.0b changed heartbeat timing, so 239 no longer replays it;
 # the seed was re-pinned to 33, the first lossy seed in which a lost
-# proposal is again replaced by an older-term entry. The regression test
-# fails if the seed stops producing that case.
+# proposal is again replaced by an older-term entry. The fix for stale
+# append rejects (chunk 4, seed stale-reject-resets-next) changed the run
+# again, and the seed was re-pinned to 32, again the first lossy seed that
+# produces the case. The regression test fails if the seed stops producing
+# that case.
 # In seed 239, a proposal accepted by the leader of term 9 at index 95 is
 # lost, and index 95 ends up holding an uncommitted term-6 entry that the
 # leader of term 10 held and committed with its no-op. Legal Raft; it
 # exposed a wrong oracle in the scenario test (kind=oracle: the bug was in
 # the test, not in the system). Replayed by
 # TestRegression_LostProposalReplacedByOlderTermEntry.
-seed=33
+seed=32
 profile=lossy
 kind=oracle

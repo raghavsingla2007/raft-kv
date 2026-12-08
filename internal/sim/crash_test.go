@@ -326,7 +326,7 @@ func TestRegression_LostProposalReplacedByOlderTermEntry(t *testing.T) {
 	st := runCrashRestart(t, newSim(t, f.seed, f.profile), nil)
 	t.Logf("seed %d profile %s: %d lost proposals, %d replaced by an older-term entry", f.seed, f.profile, st.lost, st.lostToOlder)
 	if st.lostToOlder == 0 {
-		t.Fatalf("seed %d profile %s no longer produces a lost proposal replaced by an older-term entry: re-pin the seed (the run changed)", f.seed, f.profile)
+		t.Fatalf("seed stale: re-pin: seed %d profile %s no longer produces a lost proposal replaced by an older-term entry (the run changed)", f.seed, f.profile)
 	}
 }
 

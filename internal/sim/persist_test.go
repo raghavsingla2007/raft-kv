@@ -113,7 +113,7 @@ func restartNode(t *testing.T, s *Sim, i int) bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.inv.OnRestart(s.Now(), nd.id, rs.HardState); err != nil {
+	if err := s.inv.OnRestart(s.Now(), nd.id, rs); err != nil {
 		s.fail(err)
 		return true
 	}

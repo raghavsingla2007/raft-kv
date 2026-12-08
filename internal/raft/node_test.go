@@ -315,3 +315,26 @@ func TestStep_RejectsMisaddressedMessages(t *testing.T) {
 		})
 	}
 }
+
+func TestEntries_ReturnsACopyOfTheRange(t *testing.T) {
+	n, err := NewNode(testConfig(1, 3), RestoredState{HardState: HardState{Term: 2}, Entries: logOf(1, 1, 2)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := n.Entries(2, 4)
+	if err != nil || len(got) != 2 || got[0].Index != 2 || got[1].Term != 2 {
+		t.Fatalf("Entries(2, 4) = %v, %v; want entries 2..3", got, err)
+	}
+	got[0].Term = 9
+	if n.log.entries[1].Term != 1 {
+		t.Fatal("Entries returned a slice aliasing the log")
+	}
+	if got, err := n.Entries(4, 4); err != nil || len(got) != 0 {
+		t.Fatalf("Entries(4, 4) = %v, %v; want empty", got, err)
+	}
+	for _, r := range [][2]uint64{{0, 2}, {2, 5}, {3, 2}} {
+		if _, err := n.Entries(r[0], r[1]); err == nil {
+			t.Fatalf("Entries(%d, %d) accepted a range outside the log", r[0], r[1])
+		}
+	}
+}

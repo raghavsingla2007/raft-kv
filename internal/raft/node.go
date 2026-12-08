@@ -97,6 +97,16 @@ func (n *Node) Status() Status {
 	}
 }
 
+// Entries returns a copy of the log entries with indices in [lo, hi), for
+// drivers and invariant checks. It returns an error if the range is not
+// inside the log. The entries' Data is shared and must not be modified.
+func (n *Node) Entries(lo, hi uint64) ([]Entry, error) {
+	if lo < n.log.firstIndex() || hi > n.log.lastIndex()+1 || lo > hi {
+		return nil, fmt.Errorf("raft: entries [%d,%d) outside log [%d,%d]", lo, hi, n.log.firstIndex(), n.log.lastIndex())
+	}
+	return slices.Clone(n.log.slice(lo, hi)), nil
+}
+
 // hardState returns the current persistent state besides the log.
 func (n *Node) hardState() HardState { return HardState{Term: n.term, Vote: n.vote} }
 

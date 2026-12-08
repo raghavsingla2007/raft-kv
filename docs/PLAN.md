@@ -236,6 +236,7 @@ func (n *Node) HasReady() bool
 func (n *Node) Ready() Ready
 func (n *Node) Advance(rd Ready)                        // driver finished persisting/sending/applying rd
 func (n *Node) Status() Status                          // role, term, leader, commit, applied, lastIndex, log tail
+func (n *Node) Entries(lo, hi uint64) ([]Entry, error)  // read-only copy of log[lo:hi), for drivers and invariant checks
 
 type Ready struct {
     HardState        *HardState  // {CurrentTerm, VotedFor} if changed (Fig. 2 "persistent state")
@@ -493,14 +494,16 @@ An `invariants.Checker` observes every node's state after every event. Each chec
 | Property | Check |
 |---|---|
 | **Election Safety** (§5.2) | global `leaderOf[term]`; becoming leader in a term that already has a different leader → violation (checked across the whole run, not just at one instant) |
-| **Leader Append-Only** (§5.3) | while a node stays leader in term T, its log's `(index, term, dataHash)` prefix up to its previous lastIndex is unchanged and lastIndex never decreases |
-| **Log Matching** (§5.3) | global registry `(index, term) → (dataHash, prevTerm)`; any node holding an entry at (i, t) must match it. Matching `prevTerm` makes the prefix property hold by induction |
-| **Leader Completeness** (§5.4) | global `committed[index] = (term, hash)` from every node's commitIndex; on becoming leader in term T, the node's log (or snapshot) contains every committed entry |
-| **State Machine Safety** (§5.4.3) | global `applied[index] = (term, hash)`; every node applying index i applies the same entry. Each node applies gap-free, increasing indices |
+| **Leader Append-Only** (§5.3) | while a node stays leader in term T, lastIndex never decreases and the entry `(index, term, dataHash)` at its previous lastIndex is unchanged (checked every step, O(1)); a rewrite of an earlier entry is caught by Log Matching |
+| **Log Matching** (§5.3) | global registry `(index, term) → (dataHash, prevTerm)`; any node holding an entry at (i, t) must match it. Matching `prevTerm` makes the prefix property hold by induction. Checked on the log changes each Ready hands to storage (`TruncateFrom` + `Entries`), and on the durable log at every restart |
+| **Leader Completeness** (§5.4) | global `committed[index] = (term, hash, atTerm)` from every node's commitIndex, where `atTerm` is the lowest term of a node seen committing it (an upper bound on the term in which it was committed). A leader of term T must hold every committed entry with `atTerm < T`, checked incrementally from its election on, so entries registered after the election are covered too. Entries that may have been committed only in T or later are not required of a stale leader of T (Fig. 3: "committed in a given term") |
+| **State Machine Safety** (§5.4.3) | global `applied[index] = (term, hash)`; every node applying index i applies the same entry. Two nodes committing different entries at one index is reported under the same name |
+| Apply order (P10) | each node applies gap-free, strictly increasing indices, starting again at the snapshot index after a restart (`ApplyOrder`) |
 | Term monotonicity | within a node's lifetime, `currentTerm` never decreases. **Across crash/restart** the check uses externally visible state: the simulator records, per node, the highest term the node ever put in a message that was actually **sent** (released after sync). After a restart, the node's durable `currentTerm` must be ≥ that value. A term that existed only in memory and was lost in a crash is legal, because nobody saw it. Catches an unpersisted term (P2). |
 | Vote uniqueness | based on `MsgVoteResp{granted}` messages actually **sent**: for each `(voter, term)` the simulator records the candidate of the first granted vote; a second sent grant for a different candidate in the same term, in the same or a later lifetime, is a violation. Catches an unpersisted votedFor (P1). |
-| Commit monotonicity | `commitIndex` never decreases within a node's lifetime |
-| Replica convergence | at the end of settle, all live replicas have identical state-machine hashes |
+| Commit monotonicity | `commitIndex` never decreases within a node's lifetime (`CommitMonotonicity`) |
+| Replica convergence | at the end of settle, all live replicas have applied the same index and have identical state-machine hashes (`ReplicaConvergence`) |
+| Persistence ordering (P20) | checked by the sim driver on every sent message against the sender's durable state (§4.2), reported as `PersistenceOrdering` |
 
 **Compacted prefixes (chunk 7):** once snapshots land, a node's log no longer starts at index 1. Leader Append-Only and Log Matching must then compare only the indices a node still holds (above its snapshot index), and treat the snapshot's `(lastIncludedIndex, lastIncludedTerm)` as the matching point for the compacted prefix. Leader Completeness accepts a committed entry as present if it is covered by the node's snapshot. Task 7.3 updates the checks accordingly.
 

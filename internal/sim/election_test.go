@@ -10,6 +10,18 @@ import (
 
 const second = int64(1_000_000) // virtual microseconds
 
+// statusView is an invariants.NodeView of a node with an empty log.
+type statusView struct{ st raft.Status }
+
+func (v statusView) Status() raft.Status { return v.st }
+
+func (v statusView) Entries(lo, hi uint64) ([]raft.Entry, error) {
+	if lo != hi {
+		return nil, errors.New("statusView has no entries")
+	}
+	return nil, nil
+}
+
 func newSim(t *testing.T, seed uint64, profile string) *Sim {
 	t.Helper()
 	s, err := New(Config{Seed: seed, Profile: mustProfile(t, profile)})
@@ -184,12 +196,12 @@ func TestSim_InvariantViolationStopsTheRun(t *testing.T) {
 	for seed := uint64(1); seed <= 20; seed++ {
 		s := newSim(t, seed, "calm")
 		for term := uint64(1); term <= 100; term++ {
-			if err := s.inv.AfterStep(0, raft.Status{ID: 5, Role: raft.RoleLeader, Term: term}); err != nil {
+			if err := s.inv.AfterStep(0, statusView{raft.Status{ID: 5, Role: raft.RoleLeader, Term: term}}); err != nil {
 				t.Fatal(err)
 			}
 		}
 		// Start node 5's lifetime term over, so only Election Safety can fire.
-		if err := s.inv.OnRestart(0, 5, raft.HardState{}); err != nil {
+		if err := s.inv.OnRestart(0, 5, raft.RestoredState{}); err != nil {
 			t.Fatal(err)
 		}
 		err := s.RunUntil(10 * second)

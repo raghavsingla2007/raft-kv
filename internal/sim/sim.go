@@ -367,6 +367,10 @@ func (s *Sim) pump(i int) {
 			s.fail(fmt.Errorf("node %d: save: %w", nd.id, err))
 			return
 		}
+		if err := s.inv.OnPersist(s.now, nd.id, rd.TruncateFrom, rd.Entries); err != nil {
+			s.fail(err)
+			return
+		}
 		lat = s.prof.Disk.draw(s.rng)
 		if s.unsafeReleaseAtSave {
 			for _, m := range rd.Messages {
@@ -398,8 +402,14 @@ func (s *Sim) syncComplete(e *event) {
 	for _, m := range rd.Messages {
 		s.send(m)
 	}
-	if len(rd.CommittedEntries) > 0 && s.onApply != nil {
-		s.onApply(s.now, nd.id, rd.CommittedEntries)
+	if len(rd.CommittedEntries) > 0 {
+		if err := s.inv.OnApply(s.now, nd.id, rd.CommittedEntries); err != nil {
+			s.fail(err)
+			return
+		}
+		if s.onApply != nil {
+			s.onApply(s.now, nd.id, rd.CommittedEntries)
+		}
 	}
 	nd.rn.Advance(rd)
 	s.check(e.node)
@@ -409,7 +419,7 @@ func (s *Sim) syncComplete(e *event) {
 // check runs the invariant checks on node i after a step (docs/PLAN.md
 // §7.5); a violation stops the run.
 func (s *Sim) check(i int) {
-	if err := s.inv.AfterStep(s.now, s.nodes[i].rn.Status()); err != nil {
+	if err := s.inv.AfterStep(s.now, s.nodes[i].rn); err != nil {
 		s.fail(err)
 	}
 }

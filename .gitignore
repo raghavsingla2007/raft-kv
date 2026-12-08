@@ -1,5 +1,8 @@
-# Build output
+# Build output (and binaries `go build ./cmd/<name>` leaves in the root)
 /bin/
+/raftkv
+/raftkv-server
+/raftkv-sim
 *.exe
 *.test
 *.out

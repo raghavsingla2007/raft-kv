@@ -21,8 +21,9 @@ type Node struct {
 	commit  uint64
 	applied uint64
 
-	role Role
-	lead ID
+	role  Role
+	lead  ID
+	votes []voteState // candidate only: one slot per peer, by sorted position
 
 	// Timers, counted in ticks (§5.2).
 	electionElapsed           int
@@ -110,12 +111,11 @@ func (n *Node) resetElectionTimer() {
 
 // Tick advances the node's logical clock by one tick.
 func (n *Node) Tick() {
-	switch n.role {
-	case RoleLeader:
-		n.heartbeatElapsed++
-	default:
-		n.electionElapsed++
+	if n.role == RoleLeader {
+		n.tickHeartbeat()
+		return
 	}
+	n.tickElection()
 }
 
 // Step delivers a message from a peer. It returns an error for a message that
@@ -130,6 +130,22 @@ func (n *Node) Step(m Message) error {
 	}
 	if _, ok := n.peerIndex(m.From); !ok {
 		return fmt.Errorf("raft: message from unknown node %d", m.From)
+	}
+	if !n.stepTerm(m) {
+		return nil
+	}
+	switch m.Type {
+	case MsgVote:
+		n.handleVote(m)
+	case MsgVoteResp:
+		n.handleVoteResp(m)
+	case MsgApp:
+		n.handleApp(m)
+	case MsgAppResp, MsgSnap, MsgSnapResp:
+		// Replication (chunk 2) and snapshots (chunk 7) handle these; the
+		// term rules above already applied.
+	default:
+		return fmt.Errorf("raft: unknown message type %v", m.Type)
 	}
 	return nil
 }

@@ -143,3 +143,14 @@ func (l *raftLog) stableAfter(persisted []Entry) {
 		l.stableTo = e.Index
 	}
 }
+
+// isUpToDate reports whether a log ending at (lastIndex, lastTerm) is at
+// least as up-to-date as this one (§5.4.1): the later last term wins; with
+// equal last terms, the longer log wins. Log length alone is not the rule
+// (pitfall P4).
+func (l *raftLog) isUpToDate(lastIndex, lastTerm uint64) bool {
+	if lastTerm != l.lastTerm() {
+		return lastTerm > l.lastTerm()
+	}
+	return lastIndex >= l.lastIndex()
+}

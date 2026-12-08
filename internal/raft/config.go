@@ -36,6 +36,9 @@ type Config struct {
 	ResendTicks int
 	// Rand supplies election jitter. It must not be nil.
 	Rand Rand
+	// Bugs injects deliberate bugs for the harness self-test; it has
+	// fields only in the raftbugs build (docs/PLAN.md §7.6).
+	Bugs Bugs
 }
 
 // validate checks cfg and returns the sorted peer list.

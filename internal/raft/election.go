@@ -135,6 +135,9 @@ func (n *Node) stepTerm(m Message) bool {
 		return true
 	}
 	if m.Term < n.term {
+		if n.cfg.Bugs.acceptStaleReplies() && (m.Type == MsgVoteResp || m.Type == MsgAppResp) {
+			return true // raftbugs only: a stale reply counts as current (P7)
+		}
 		// Stale request: reject it with our term so the sender steps down.
 		// Stale response: drop it (pitfall P7, P11).
 		switch m.Type {
@@ -155,7 +158,11 @@ func (n *Node) stepTerm(m Message) bool {
 // this term and the candidate's log is at least as up-to-date as ours.
 func (n *Node) handleVote(m Message) {
 	canVote := n.vote == None || n.vote == m.From
-	if canVote && n.log.isUpToDate(m.LastLogIndex, m.LastLogTerm) {
+	upToDate := n.log.isUpToDate(m.LastLogIndex, m.LastLogTerm)
+	if n.cfg.Bugs.naiveUpToDate() {
+		upToDate = m.LastLogIndex >= n.log.lastIndex() // raftbugs only (P4)
+	}
+	if canVote && upToDate {
 		n.vote = m.From
 		// Fig. 2, Followers rule 2: granting a vote resets the timer (P6).
 		n.resetElectionTimer()

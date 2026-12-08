@@ -64,7 +64,7 @@ func (n *Node) maybeCommit() {
 	}
 	// §5.4.2: only commit entries from the current term by counting
 	// replicas.
-	if t, _ := n.log.term(N); t == n.term {
+	if t, _ := n.log.term(N); t == n.term || n.cfg.Bugs.commitOldTerm() {
 		n.commit = N
 	}
 }
@@ -204,17 +204,19 @@ func (n *Node) handleApp(m Message) {
 	// entry that conflicts (same index, different term), then append what
 	// is new. Entries that already match are kept as they are, so a stale
 	// or reordered MsgApp can never shorten the log (pitfall P8).
-	for j, e := range m.Entries {
+	ents := m.Entries
+	if n.cfg.Bugs.alwaysTruncate() && len(ents) > 0 && m.PrevLogIndex < n.log.lastIndex() {
+		// raftbugs only: drop everything after PrevLogIndex (P8).
+		n.truncateAndAppend(ents)
+		ents = nil
+	}
+	for j, e := range ents {
 		if e.Index > n.log.lastIndex() {
-			n.log.append(m.Entries[j:]...)
+			n.log.append(ents[j:]...)
 			break
 		}
 		if t, _ := n.log.term(e.Index); t != e.Term {
-			if e.Index <= n.commit {
-				panic(fmt.Sprintf("raft: invariant violated: node %d would truncate committed entry %d (commit %d)", n.id, e.Index, n.commit))
-			}
-			n.log.truncateFrom(e.Index)
-			n.log.append(m.Entries[j:]...)
+			n.truncateAndAppend(ents[j:])
 			break
 		}
 	}
@@ -231,6 +233,16 @@ func (n *Node) handleApp(m Message) {
 	n.send(Message{Type: MsgAppResp, To: m.From, Success: true, MatchIndex: lastNew})
 }
 
+// truncateAndAppend replaces the log from ents[0].Index on with ents. A
+// committed entry is never truncated.
+func (n *Node) truncateAndAppend(ents []Entry) {
+	if i := ents[0].Index; i <= n.commit {
+		panic(fmt.Sprintf("raft: invariant violated: node %d would truncate committed entry %d (commit %d)", n.id, i, n.commit))
+	}
+	n.log.truncateFrom(ents[0].Index)
+	n.log.append(ents...)
+}
+
 // handleAppResp processes a MsgAppResp of the current term. Replies from
 // earlier terms never get here (stepTerm drops them, pitfall P7).
 func (n *Node) handleAppResp(m Message) error {
@@ -243,7 +255,7 @@ func (n *Node) handleAppResp(m Message) error {
 		if m.MatchIndex > n.log.lastIndex() {
 			return fmt.Errorf("raft: MsgAppResp from %d acknowledges index %d beyond last index %d", m.From, m.MatchIndex, n.log.lastIndex())
 		}
-		if m.MatchIndex <= pr.match {
+		if m.MatchIndex <= pr.match && !n.cfg.Bugs.acceptStaleReplies() {
 			return nil // duplicate or reordered reply: nothing new (P7)
 		}
 		pr.match = m.MatchIndex

@@ -62,15 +62,16 @@ func (p ChaosProfile) Validate() error {
 }
 
 // chaosNemesis is the generic nemesis of the chaos profiles: every 0.2-1 s
-// one action among crashes (at most 2 nodes down, the leader half the
-// time, half of them timed to land between a Save and its sync), the five
-// partition kinds (or the heal of the current one), network weather and
-// disk weather.
+// one action among crashes (the leader half the time, half of them timed
+// to land between a Save and its sync), process pauses (the leader half
+// the time), the five partition kinds (or the heal of the current one),
+// network weather and disk weather. At most 2 nodes are crashed or paused
+// at once.
 var chaosNemesis = NemesisConfig{
 	IntervalMin: 200_000, IntervalMax: 1_000_000,
-	CrashWeight: 3, PartitionWeight: 3, WeatherWeight: 2, DiskWeight: 1,
-	MaxDown: 2, DownMin: 50_000, DownMax: 2_000_000,
-	LeaderCrashPercent: 50, InWindowPercent: 50,
+	CrashWeight: 3, PauseWeight: 2, PartitionWeight: 3, WeatherWeight: 2, DiskWeight: 1,
+	MaxDown: 2, DownMin: 50_000, DownMax: 2_000_000, PauseMin: 100_000, PauseMax: 2_000_000,
+	LeaderPercent: 50, InWindowPercent: 50,
 	PartitionMin: 500_000, PartitionMax: 3_000_000,
 	WeatherMin: 1_000_000, WeatherMax: 5_000_000,
 	DelayMaxMicros: 50_000, SpikeMaxMicros: 500_000, SpikeMaxPercent: 5,
@@ -87,6 +88,9 @@ func chaosCluster(name string, version int, net NetWeather) Profile {
 		Nodes: 5, TickMicros: 10_000, ElectionTicks: 10, HeartbeatTicks: 1, ClockSkewPercent: 5,
 		Net:  net,
 		Disk: defaultDisk,
+		// Small batches exercise multi-batch catch-up and batch
+		// boundaries; 256 is the production default.
+		BatchSizes: []int{4, 16, 256},
 	}
 }
 
@@ -206,6 +210,9 @@ const LowCoverageOps = 10
 type RunOptions struct {
 	Seed    uint64
 	Profile ChaosProfile
+	// Knob names one injected bug of the raftbugs build (KnobNames), for
+	// the harness self-test; empty for none.
+	Knob string
 	// Trace, if non-nil, receives the text trace.
 	Trace io.Writer
 	// LinTimeout overrides the profile's Porcupine budget if positive.
@@ -223,6 +230,7 @@ type RunOptions struct {
 type RunResult struct {
 	Seed     uint64   `json:"seed"`
 	Profile  string   `json:"profile"`
+	Knob     string   `json:"knob,omitempty"`
 	Category Category `json:"category"`
 	// Detail is the violated property (SAFETY_VIOLATION), what did not
 	// settle (LIVENESS_FAILURE) or the panic value (PANIC).
@@ -241,10 +249,12 @@ type RunResult struct {
 	FinalReads FinalReadStats `json:"final_reads"`
 	// OpsPerKey lists the per-key history sizes Porcupine checked, and
 	// LinMicros its wall-clock time.
-	OpsPerKey  []int      `json:"ops_per_key,omitempty"`
-	LinMicros  int64      `json:"lin_us"`
-	WallMicros int64      `json:"wall_us"`
-	Faults     FaultStats `json:"faults"`
+	OpsPerKey []int `json:"ops_per_key,omitempty"`
+	// MaxEntriesPerMsg is the run's batch size (0: the raft default).
+	MaxEntriesPerMsg int        `json:"max_entries_per_msg"`
+	LinMicros        int64      `json:"lin_us"`
+	WallMicros       int64      `json:"wall_us"`
+	Faults           FaultStats `json:"faults"`
 
 	lin *lincheck.Result
 }
@@ -280,10 +290,14 @@ func (r RunResult) Summary() string {
 }
 
 // ReproLine is the one-line repro of a run (docs/PLAN.md §7.3): the command
-// that replays it, then the commit, the Go version and the result.
+// that replays it, then the commit, the Go version and the result. A run
+// with an injected bug replays with the raftbugs build and its -knob.
 func ReproLine(r RunResult, commit, goVersion string) string {
-	return fmt.Sprintf("go run ./cmd/raftkv-sim -seed %d -profile %s   # commit %s, %s, result=%s",
-		r.Seed, r.Profile, commit, goVersion, r.Summary())
+	cmd := fmt.Sprintf("go run ./cmd/raftkv-sim -seed %d -profile %s", r.Seed, r.Profile)
+	if r.Knob != "" {
+		cmd = fmt.Sprintf("go run -tags raftbugs ./cmd/raftkv-sim -seed %d -profile %s -knob %s", r.Seed, r.Profile, r.Knob)
+	}
+	return fmt.Sprintf("%s   # commit %s, %s, result=%s", cmd, commit, goVersion, r.Summary())
 }
 
 // RunChaos runs one chaos run (docs/PLAN.md §7.3). During the chaos phase
@@ -301,7 +315,7 @@ func RunChaos(o RunOptions) (res RunResult, err error) {
 		return RunResult{}, err
 	}
 	start := time.Now()
-	res = RunResult{Seed: o.Seed, Profile: p.Name}
+	res = RunResult{Seed: o.Seed, Profile: p.Name, Knob: o.Knob}
 	var s *Sim
 	defer func() {
 		if v := recover(); v != nil {
@@ -319,10 +333,11 @@ func RunChaos(o RunOptions) (res RunResult, err error) {
 		res.WallMicros = time.Since(start).Microseconds()
 	}()
 
-	s, err = New(Config{Seed: o.Seed, Profile: p.Cluster, Trace: o.Trace})
+	s, err = New(Config{Seed: o.Seed, Profile: p.Cluster, Trace: o.Trace, Knob: o.Knob})
 	if err != nil {
 		return RunResult{}, err
 	}
+	res.MaxEntriesPerMsg = s.maxEntries
 	if o.setup != nil {
 		o.setup(s)
 	}

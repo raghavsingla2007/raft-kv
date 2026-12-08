@@ -160,3 +160,21 @@ func TestRun_OneSeedInProcess(t *testing.T) {
 		t.Fatalf("trace file: %v", err)
 	}
 }
+
+func TestCategoryLabel(t *testing.T) {
+	tests := []struct {
+		r    sim.RunResult
+		want string
+	}{
+		{sim.RunResult{Category: sim.CategoryPass}, "PASS"},
+		{sim.RunResult{Category: sim.CategorySafety, Detail: "ElectionSafety"}, "SAFETY_VIOLATION(ElectionSafety)"},
+		{sim.RunResult{Category: sim.CategoryPanic, Detail: "raft: invariant violated: node 5 would truncate committed entry 66 (commit 70)"},
+			"PANIC(raft: invariant violated: node N would truncate committed entry N)"},
+		{sim.RunResult{Category: sim.CategoryLiveness, Detail: "x"}, "LIVENESS_FAILURE"},
+	}
+	for _, tt := range tests {
+		if got := categoryLabel(tt.r); got != tt.want {
+			t.Fatalf("categoryLabel(%+v) = %q, want %q", tt.r, got, tt.want)
+		}
+	}
+}

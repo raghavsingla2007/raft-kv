@@ -32,6 +32,9 @@ type Config struct {
 	// OnApply, if non-nil, is called with every batch of committed entries
 	// a node applies, in order.
 	OnApply func(now int64, id raft.ID, ents []raft.Entry)
+	// Knob names one injected bug of the raftbugs build (KnobNames);
+	// empty for none. Other builds reject a non-empty knob.
+	Knob string
 }
 
 // simNode is the simulator's driver state for one Raft node.
@@ -56,6 +59,11 @@ type simNode struct {
 	// waiters are the client requests this node proposed as leader, waiting
 	// for their entries to be applied (volatile).
 	waiters waiters
+	// paused is true while the node's process is paused (like SIGSTOP):
+	// its events (ticks, deliveries, sync completions, client requests)
+	// wait in deferred, in order, until Resume.
+	paused   bool
+	deferred []*event
 }
 
 // Sim is one simulated cluster. It is single-threaded and not safe for
@@ -73,6 +81,8 @@ type Sim struct {
 	// disk is the current sync latency: the profile's, unless a disk
 	// weather fault replaced it (docs/PLAN.md §7.3).
 	disk Latency
+	// maxEntries is the run's MaxEntriesPerMsg (0: the raft default).
+	maxEntries int
 
 	inv     *invariants.Checker
 	persist *persistChecker
@@ -119,7 +129,12 @@ func New(cfg Config) (*Sim, error) {
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
+	k, err := parseKnob(cfg.Knob)
+	if err != nil {
+		return nil, err
+	}
 	s := &Sim{
+		knobs:   k,
 		seed:    cfg.Seed,
 		prof:    p,
 		rng:     rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9e3779b97f4a7c15)),
@@ -132,6 +147,9 @@ func New(cfg Config) (*Sim, error) {
 		persist: newPersistChecker(),
 	}
 	s.seedLn = fmt.Sprintf("seed=%d profile=%s/v%d", cfg.Seed, p.Name, p.Version)
+	if len(p.BatchSizes) > 0 {
+		s.maxEntries = p.BatchSizes[s.rng.IntN(len(p.BatchSizes))]
+	}
 	for i := range p.Nodes {
 		s.ids = append(s.ids, raft.ID(i+1))
 	}
@@ -170,7 +188,10 @@ func (s *Sim) start(i int) error {
 		Peers:          s.ids,
 		ElectionTicks:  s.prof.ElectionTicks,
 		HeartbeatTicks: s.prof.HeartbeatTicks,
-		Rand:           nd.rand,
+		// 0 is the raft default.
+		MaxEntriesPerMsg: s.maxEntries,
+		Rand:             nd.rand,
+		Bugs:             s.knobs.raftBugs(),
 	}, rs)
 	if err != nil {
 		return err
@@ -213,6 +234,9 @@ func (s *Sim) Net() *Net { return s.net }
 
 // Profile returns the run's profile.
 func (s *Sim) Profile() Profile { return s.prof }
+
+// MaxEntriesPerMsg returns the run's batch size (0: the raft default).
+func (s *Sim) MaxEntriesPerMsg() int { return s.maxEntries }
 
 // ReproArgs describes the run's seed and profile.
 func (s *Sim) ReproArgs() string { return s.seedLn }
@@ -274,6 +298,7 @@ func (s *Sim) Crash(id raft.ID, mode storage.CrashMode) (storage.CrashReport, er
 	}
 	rep := nd.st.Crash(mode, s.rng)
 	nd.alive = false
+	nd.paused, nd.deferred = false, nil // a killed process loses its input
 	nd.pending = nil
 	nd.out = nil
 	nd.waiters = waiters{} // lost with the node: their clients time out
@@ -293,13 +318,18 @@ func (s *Sim) Restart(id raft.ID) error {
 	}
 	rs, err := nd.st.Load()
 	if err != nil {
-		return err
+		s.fail(fmt.Errorf("restart of node %d: %w", id, err))
+		return s.err
 	}
 	if err := s.inv.OnRestart(s.now, id, rs); err != nil {
 		s.fail(err)
 		return s.err
 	}
-	return s.start(i)
+	if err := s.start(i); err != nil {
+		s.fail(fmt.Errorf("restart of node %d: %w", id, err))
+		return s.err
+	}
+	return nil
 }
 
 // Applied returns node id's last applied index and the StateHash of its KV
@@ -358,6 +388,50 @@ func (s *Sim) SetLink(from, to raft.ID, up bool) { s.net.SetLink(s.pos(from), s.
 
 // Heal restores every link.
 func (s *Sim) Heal() { s.net.Heal() }
+
+// Pause pauses node id's process (like SIGSTOP): until Resume it does not
+// tick, and the messages, sync completions and client requests that reach
+// it wait, in order. Its clock stops, so on resume it handles the backlog
+// late: replies it sends then may be stale, and a paused leader may
+// still believe it leads. It returns ErrNodeDown for a crashed node.
+func (s *Sim) Pause(id raft.ID) error {
+	nd := s.nodes[s.pos(id)]
+	if !nd.alive {
+		return ErrNodeDown
+	}
+	nd.paused = true
+	return nil
+}
+
+// Resume resumes a paused node: the events that waited are scheduled now,
+// in their original order. Resuming a node that is not paused does
+// nothing.
+func (s *Sim) Resume(id raft.ID) {
+	nd := s.nodes[s.pos(id)]
+	if !nd.paused {
+		return
+	}
+	nd.paused = false
+	for _, e := range nd.deferred {
+		e.at = s.now
+		s.schedule(e)
+	}
+	nd.deferred = nil
+}
+
+// Paused reports whether node id is paused.
+func (s *Sim) Paused(id raft.ID) bool { return s.nodes[s.pos(id)].paused }
+
+// deferIfPaused keeps an event for node i until it resumes, if it is
+// paused, and reports whether it did.
+func (s *Sim) deferIfPaused(i int, e *event) bool {
+	nd := s.nodes[i]
+	if !nd.paused {
+		return false
+	}
+	nd.deferred = append(nd.deferred, e)
+	return true
+}
 
 // SetDisk replaces the sync latency distribution (disk weather).
 func (s *Sim) SetDisk(l Latency) { s.disk = l }
@@ -436,7 +510,7 @@ func (s *Sim) process(e *event) {
 		return
 	case evTick:
 		nd := s.nodes[e.node]
-		if !nd.alive || e.incarnation != nd.incarnation {
+		if !nd.alive || e.incarnation != nd.incarnation || s.deferIfPaused(e.node, e) {
 			return
 		}
 		nd.rn.Tick()
@@ -447,6 +521,9 @@ func (s *Sim) process(e *event) {
 	case evDeliver:
 		nd := s.nodes[e.node]
 		from := int(e.msg.From) - 1
+		if nd.alive && s.deferIfPaused(e.node, e) {
+			return // the link is checked when it is delivered
+		}
 		if !nd.alive || !s.net.Up(from, e.node) {
 			s.record(e, e.node, &e.msg) // dropped at delivery
 			return
@@ -459,6 +536,9 @@ func (s *Sim) process(e *event) {
 		s.check(e.node)
 		s.pump(e.node)
 	case evSyncComplete:
+		if nd := s.nodes[e.node]; nd.alive && e.incarnation == nd.incarnation && s.deferIfPaused(e.node, e) {
+			return
+		}
 		s.syncComplete(e)
 	case evClientStart:
 		s.record(e, -1, nil)
@@ -473,6 +553,9 @@ func (s *Sim) process(e *event) {
 		s.clientActions(c, c.sm.OnResponse(s.now, e.cresp.attempt, e.cresp.resp))
 	case evClientReq:
 		nd := s.nodes[e.node]
+		if nd.alive && s.deferIfPaused(e.node, e) {
+			return
+		}
 		s.record(e, e.node, nil)
 		if !nd.alive {
 			s.clientNet.toDownNode++
@@ -508,7 +591,7 @@ func (s *Sim) pump(i int) {
 		replace := rd.TruncateFrom != 0 && len(rd.Entries) > 0
 		var keep []outMsg
 		for _, o := range nd.out {
-			early := s.unsafeReleaseAtSave ||
+			early := s.unsafeReleaseAtSave || s.knobs.releaseAtSave() ||
 				(s.unsafeReleaseAckOnReplace && replace && o.m.Type == raft.MsgAppResp && o.m.Success && o.m.MatchIndex >= rd.TruncateFrom)
 			if early {
 				s.send(o)

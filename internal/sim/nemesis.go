@@ -54,15 +54,19 @@ func (k PartitionKind) String() string {
 type NemesisConfig struct {
 	// IntervalMin..IntervalMax is the pause between two nemesis actions.
 	IntervalMin, IntervalMax int64
-	// The weights choose each action: a crash, a partition (or the heal
-	// of the current one), network weather, or disk weather.
-	CrashWeight, PartitionWeight, WeatherWeight, DiskWeight int
-	// MaxDown bounds the nodes that are down at once.
+	// The weights choose each action: a crash, a process pause, a
+	// partition (or the heal of the current one), network weather, or
+	// disk weather.
+	CrashWeight, PauseWeight, PartitionWeight, WeatherWeight, DiskWeight int
+	// MaxDown bounds the nodes that are crashed or paused at once.
 	MaxDown int
 	// DownMin..DownMax is how long a crashed node stays down.
 	DownMin, DownMax int64
-	// LeaderCrashPercent is the chance that a crash targets the leader.
-	LeaderCrashPercent int
+	// PauseMin..PauseMax is how long a paused node stays paused.
+	PauseMin, PauseMax int64
+	// LeaderPercent is the chance that a crash or a pause targets the
+	// leader.
+	LeaderPercent int
 	// InWindowPercent is the chance that a crash waits for the first
 	// moment its node has a sync in progress (at most 100 ms), so that it
 	// lands between a Save and its sync completion.
@@ -91,15 +95,17 @@ func (c NemesisConfig) validate(nodes int) error {
 	switch {
 	case c.IntervalMin < 1 || c.IntervalMax < c.IntervalMin:
 		return fmt.Errorf("sim: nemesis: need 1 <= IntervalMin <= IntervalMax")
-	case c.CrashWeight < 0 || c.PartitionWeight < 0 || c.WeatherWeight < 0 || c.DiskWeight < 0:
+	case c.CrashWeight < 0 || c.PauseWeight < 0 || c.PartitionWeight < 0 || c.WeatherWeight < 0 || c.DiskWeight < 0:
 		return fmt.Errorf("sim: nemesis: weights must be >= 0")
-	case c.CrashWeight+c.PartitionWeight+c.WeatherWeight+c.DiskWeight == 0:
+	case c.CrashWeight+c.PauseWeight+c.PartitionWeight+c.WeatherWeight+c.DiskWeight == 0:
 		return fmt.Errorf("sim: nemesis: all weights are zero")
 	case c.MaxDown < 0 || c.MaxDown >= nodes:
 		return fmt.Errorf("sim: nemesis: need 0 <= MaxDown < Nodes")
 	case c.DownMin < 0 || c.DownMax < c.DownMin:
 		return fmt.Errorf("sim: nemesis: need 0 <= DownMin <= DownMax")
-	case c.LeaderCrashPercent < 0 || c.LeaderCrashPercent > 100 || c.InWindowPercent < 0 || c.InWindowPercent > 100:
+	case c.PauseMin < 0 || c.PauseMax < c.PauseMin:
+		return fmt.Errorf("sim: nemesis: need 0 <= PauseMin <= PauseMax")
+	case c.LeaderPercent < 0 || c.LeaderPercent > 100 || c.InWindowPercent < 0 || c.InWindowPercent > 100:
 		return fmt.Errorf("sim: nemesis: percentages must be in [0,100]")
 	case c.PartitionMin < 0 || c.PartitionMax < c.PartitionMin:
 		return fmt.Errorf("sim: nemesis: need 0 <= PartitionMin <= PartitionMax")
@@ -125,6 +131,8 @@ type FaultStats struct {
 	CrashesInWindow [2]int `json:"crashes_between_save_and_sync"`
 	LeaderCrashes   int    `json:"leader_crashes"`
 	Restarts        int    `json:"restarts"`
+	Pauses          int    `json:"pauses"`
+	LeaderPauses    int    `json:"leader_pauses"`
 	// Partitions counts partitions by PartitionKind.
 	Partitions  [numPartitionKinds]int `json:"partitions"`
 	Heals       int                    `json:"heals"`
@@ -140,6 +148,8 @@ func (f *FaultStats) Add(b FaultStats) {
 	}
 	f.LeaderCrashes += b.LeaderCrashes
 	f.Restarts += b.Restarts
+	f.Pauses += b.Pauses
+	f.LeaderPauses += b.LeaderPauses
 	for i := range f.Partitions {
 		f.Partitions[i] += b.Partitions[i]
 	}
@@ -158,8 +168,9 @@ type nemesis struct {
 	baseNet  NetWeather
 	baseDisk Latency
 
-	// down marks nodes that are crashed or about to be (a crash waiting
-	// for a sync in progress), by position; nDown counts them.
+	// down marks nodes that are crashed, paused, or about to crash (a
+	// crash waiting for a sync in progress), by position; nDown counts
+	// them.
 	down  []bool
 	nDown int
 	// partitioned is true while a partition is in place. The epochs make
@@ -191,16 +202,71 @@ func (n *nemesis) step() {
 	}
 	s, c := n.s, n.cfg
 	defer s.Schedule(s.now+uniform(s.rng, c.IntervalMin, c.IntervalMax), "nemesis", n.step)
-	switch r := s.rng.IntN(c.CrashWeight + c.PartitionWeight + c.WeatherWeight + c.DiskWeight); {
+	switch r := s.rng.IntN(c.CrashWeight + c.PauseWeight + c.PartitionWeight + c.WeatherWeight + c.DiskWeight); {
 	case r < c.CrashWeight:
 		n.crash()
-	case r < c.CrashWeight+c.PartitionWeight:
+	case r < c.CrashWeight+c.PauseWeight:
+		n.pause()
+	case r < c.CrashWeight+c.PauseWeight+c.PartitionWeight:
 		n.partition()
-	case r < c.CrashWeight+c.PartitionWeight+c.WeatherWeight:
+	case r < c.CrashWeight+c.PauseWeight+c.PartitionWeight+c.WeatherWeight:
 		n.weather()
 	default:
 		n.diskWeather()
 	}
+}
+
+// pickTarget returns the position of the node a crash or a pause hits: the
+// leader LeaderPercent of the time (if there is one that is not already
+// down), otherwise a random running node that is not down; -1 if none.
+func (n *nemesis) pickTarget() int {
+	s := n.s
+	if s.rng.IntN(100) < n.cfg.LeaderPercent {
+		if l := n.leaderPos(); l >= 0 && !n.down[l] {
+			return l
+		}
+	}
+	var live []int
+	for i, nd := range s.nodes {
+		if nd.alive && !n.down[i] {
+			live = append(live, i)
+		}
+	}
+	if len(live) == 0 {
+		return -1
+	}
+	return live[s.rng.IntN(len(live))]
+}
+
+// pause pauses a node's process (Sim.Pause) for PauseMin..PauseMax,
+// unless MaxDown nodes are already crashed or paused.
+func (n *nemesis) pause() {
+	s := n.s
+	if n.nDown >= n.cfg.MaxDown {
+		return
+	}
+	i := n.pickTarget()
+	if i < 0 {
+		return
+	}
+	id := s.ids[i]
+	if s.nodes[i].rn.Status().Role == raft.RoleLeader {
+		n.stats.LeaderPauses++
+	}
+	if err := s.Pause(id); err != nil {
+		panic(fmt.Sprintf("sim: invariant violated: nemesis paused node %d, which is down", id))
+	}
+	n.down[i] = true
+	n.nDown++
+	n.stats.Pauses++
+	s.Schedule(s.now+uniform(s.rng, n.cfg.PauseMin, n.cfg.PauseMax), fmt.Sprintf("resume n%d", id), func() {
+		if !n.active() {
+			return // the heal resumed it
+		}
+		s.Resume(id)
+		n.down[i] = false
+		n.nDown--
+	})
 }
 
 // leaderPos returns the position of the quorum-acknowledged leader, or of
@@ -221,7 +287,7 @@ func (n *nemesis) leaderPos() int {
 	return best
 }
 
-// crash crashes the leader (LeaderCrashPercent of the time) or a random
+// crash crashes the leader (LeaderPercent of the time) or a random
 // live node, in a random crash mode, either at once or at the first moment
 // it has a sync in progress, unless MaxDown nodes are already down. The
 // node restarts after DownMin..DownMax.
@@ -230,23 +296,9 @@ func (n *nemesis) crash() {
 	if n.nDown >= c.MaxDown {
 		return
 	}
-	target := -1
-	if s.rng.IntN(100) < c.LeaderCrashPercent {
-		if l := n.leaderPos(); l >= 0 && !n.down[l] {
-			target = l
-		}
-	}
+	target := n.pickTarget()
 	if target < 0 {
-		var live []int
-		for i, nd := range s.nodes {
-			if nd.alive && !n.down[i] {
-				live = append(live, i)
-			}
-		}
-		if len(live) == 0 {
-			return
-		}
-		target = live[s.rng.IntN(len(live))]
+		return
 	}
 	mode := storage.CrashMode(s.rng.IntN(2))
 	n.down[target] = true
@@ -424,6 +476,7 @@ func (n *nemesis) heal() {
 	n.partitioned = false
 	for i, nd := range s.nodes {
 		n.down[i] = false
+		s.Resume(nd.id)
 		if nd.alive {
 			continue
 		}

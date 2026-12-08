@@ -85,6 +85,10 @@ type Profile struct {
 	Net NetWeather
 	// Disk is the latency of a sync (fsync) from Save to its completion.
 	Disk Latency
+	// BatchSizes, if not empty, lists the MaxEntriesPerMsg values a run
+	// may use: each run draws one for the whole cluster. Empty means the
+	// raft default (256) without a draw.
+	BatchSizes []int
 }
 
 // Validate checks the profile for consistency.
@@ -109,6 +113,11 @@ func (p Profile) Validate() error {
 	}
 	if err := p.Disk.validate("disk"); err != nil {
 		return fmt.Errorf("profile %s: %w", p.Name, err)
+	}
+	for _, b := range p.BatchSizes {
+		if b < 1 {
+			return fmt.Errorf("sim: profile %s: BatchSizes must be >= 1", p.Name)
+		}
 	}
 	return nil
 }

@@ -5,7 +5,7 @@ SEEDS ?= 1000
 PROFILE ?= chaos
 DATE ?= $(shell date +%Y-%m-%d)
 
-.PHONY: check test lint purity chaos-smoke chaos test-count
+.PHONY: check test lint purity chaos-smoke chaos harness-selftest test-count
 
 ## check: run the full check suite (see CLAUDE.md)
 check:
@@ -31,6 +31,11 @@ chaos-smoke:
 ## writes bench/results/<date>-chaos-<profile>.json (docs/PLAN.md §15)
 chaos:
 	$(GO) run ./cmd/raftkv-sim -seeds 1-$(SEEDS) -profile $(PROFILE) -out bench/results/$(DATE)-chaos-$(PROFILE).json
+
+## harness-selftest: every raftbugs knob against the generic profiles over
+## 50 seeds; writes bench/results/<date>-selftest.json (docs/PLAN.md §7.6, §15)
+harness-selftest:
+	$(GO) run -tags raftbugs ./cmd/raftkv-sim -selftest -seeds 1-50 -out bench/results/$(DATE)-selftest.json
 
 ## test-count: count top-level tests and subtests (from go test -json)
 test-count:

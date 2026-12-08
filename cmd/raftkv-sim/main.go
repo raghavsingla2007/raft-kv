@@ -3,6 +3,7 @@
 //
 //	raftkv-sim -seed 8231 -profile chaos          # one run, in process
 //	raftkv-sim -seeds 1-1000 -profile chaos -out results.json
+//	raftkv-sim -selftest -seeds 1-50 -out selftest.json   # -tags raftbugs
 //
 // With -seeds, the runs go to a pool of worker processes (one per core by
 // default); each run is still single-threaded and deterministic. Every run
@@ -10,6 +11,10 @@
 // the commit and the Go version. Failing runs save their trace, Porcupine
 // visualization and repro under -failures. The exit status is 1 if any run
 // did not pass.
+//
+// Built with -tags raftbugs, -knob NAME injects one bug, and -selftest runs
+// the harness self-test (docs/PLAN.md §7.6): every knob against the generic
+// profiles, with the same seeds run without a knob as the control.
 package main
 
 import (
@@ -38,6 +43,10 @@ type options struct {
 	seed       uint64
 	seeds      string
 	profile    string
+	knob       string
+	selftest   bool
+	profiles   string
+	knobs      string
 	workers    int
 	out        string
 	failures   string
@@ -54,6 +63,10 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs.Uint64Var(&o.seed, "seed", 0, "run this one seed in process")
 	fs.StringVar(&o.seeds, "seeds", "", "run a range of seeds `A-B` (inclusive) in a process pool")
 	fs.StringVar(&o.profile, "profile", "chaos", "chaos profile: "+strings.Join(sim.ChaosProfileNames(), ", "))
+	fs.StringVar(&o.knob, "knob", "", "inject one bug (raftbugs build): "+strings.Join(sim.KnobNames(), ", "))
+	fs.BoolVar(&o.selftest, "selftest", false, "run the harness self-test over -seeds (raftbugs build)")
+	fs.StringVar(&o.profiles, "profiles", "chaos,dup-heavy", "generic profiles of the -selftest")
+	fs.StringVar(&o.knobs, "knobs", "", "knobs of the -selftest, comma-separated (empty: all)")
 	fs.IntVar(&o.workers, "j", runtime.NumCPU(), "worker processes for -seeds")
 	fs.StringVar(&o.out, "out", "", "write the results JSON to this file (-seeds)")
 	fs.StringVar(&o.failures, "failures", "chaos-failures", "directory for traces, Porcupine HTML and repros of failing runs (empty: none)")
@@ -69,6 +82,9 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	}
 	if !o.worker && (o.seed == 0) == (o.seeds == "") {
 		return o, errors.New("give exactly one of -seed N or -seeds A-B")
+	}
+	if o.selftest && (o.seeds == "" || o.knob != "") {
+		return o, errors.New("-selftest needs -seeds and no -knob")
 	}
 	if o.workers < 1 {
 		return o, errors.New("-j must be at least 1")
@@ -96,6 +112,14 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	src := bench.SourceInfo()
 	o.source = src.Short()
+	if o.selftest {
+		lo, hi, err := parseSeeds(o.seeds)
+		if err != nil {
+			fmt.Fprintln(stderr, "raftkv-sim:", err)
+			return 2
+		}
+		return runSelfTest(o, src, lo, hi, stdout, stderr)
+	}
 	if o.seed != 0 {
 		return runOne(o, prof, stdout, stderr)
 	}
@@ -130,7 +154,7 @@ func goVersion() string { return runtime.Version() }
 
 // runOne runs a single seed in process, with an optional text trace.
 func runOne(o options, prof sim.ChaosProfile, stdout, stderr io.Writer) int {
-	ro := sim.RunOptions{Seed: o.seed, Profile: prof, LinTimeout: o.linTimeout}
+	ro := sim.RunOptions{Seed: o.seed, Profile: prof, Knob: o.knob, LinTimeout: o.linTimeout}
 	if o.trace != "" {
 		f, err := os.Create(o.trace)
 		if err != nil {
@@ -148,8 +172,8 @@ func runOne(o options, prof sim.ChaosProfile, stdout, stderr io.Writer) int {
 		return 2
 	}
 	fmt.Fprintln(stdout, sim.ReproLine(res, o.source, goVersion()))
-	fmt.Fprintf(stdout, "trace hash %s, %d steps, %d ops completed, %d unknown, wall %v\n",
-		res.TraceHash, res.Steps, res.CompletedOps, res.UnknownOps, time.Duration(res.WallMicros)*time.Microsecond)
+	fmt.Fprintf(stdout, "trace hash %s, %d steps, %d ops completed, %d unknown, batch size %d, wall %v\n",
+		res.TraceHash, res.Steps, res.CompletedOps, res.UnknownOps, res.MaxEntriesPerMsg, time.Duration(res.WallMicros)*time.Microsecond)
 	if res.Pass() {
 		return 0
 	}
@@ -166,6 +190,7 @@ func runOne(o options, prof sim.ChaosProfile, stdout, stderr io.Writer) int {
 type job struct {
 	Seed    uint64 `json:"seed"`
 	Profile string `json:"profile"`
+	Knob    string `json:"knob,omitempty"`
 }
 
 // serveWorker runs the jobs read from stdin, one JSON line each, and
@@ -182,7 +207,7 @@ func serveWorker(o options, stdin io.Reader, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		res, err := sim.RunChaos(sim.RunOptions{Seed: j.Seed, Profile: prof, LinTimeout: o.linTimeout})
+		res, err := sim.RunChaos(sim.RunOptions{Seed: j.Seed, Profile: prof, Knob: j.Knob, LinTimeout: o.linTimeout})
 		if err != nil {
 			return err
 		}

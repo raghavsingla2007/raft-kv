@@ -221,8 +221,10 @@ func (n *Node) Ready() Ready {
 	}
 	var rd Ready
 	if hs := n.hardState(); hs != n.prevHS {
-		rd.HardState = &hs
 		n.prevHS = hs
+		// Unchanged outside the raftbugs build.
+		out := n.cfg.Bugs.persisted(hs)
+		rd.HardState = &out
 	}
 	rd.TruncateFrom = n.log.pendingTruncate
 	n.log.pendingTruncate = 0

@@ -196,8 +196,48 @@ func TestApply_CommittedEntriesInOrderAfterPersistence(t *testing.T) {
 // election and overwrite it. A leader that committed X by counting replicas
 // would apply an entry that is later lost (pitfall P3).
 func TestFigure8(t *testing.T) {
-	// One entry per append lets the script deliver X without S1's no-op.
-	nw := newNetworkFrom(t, 5, nil, func(c *Config) { c.MaxEntriesPerMsg = 1 })
+	nw := figure8ToC(t, nil)
+	s := nw.nodes
+	// A rule that counted replicas alone would commit X here.
+	for _, id := range nw.ids {
+		if s[id].commit >= 2 {
+			t.Fatalf("(c) S%d committed index %d: X (term 1) was committed by counting replicas", id, s[id].commit)
+		}
+	}
+	figure8D(t, nw)
+
+	// Heal everything; S1 learns it was deposed and is repaired too.
+	nw.heal()
+	for range 2 {
+		s[5].Tick()
+		nw.settle()
+	}
+	want := [][2]uint64{{1, 1}, {2, 2}, {3, 4}}
+	for _, id := range nw.ids {
+		if got := pairsOf(s[id].log.entries); !slices.Equal(got, want) {
+			t.Fatalf("S%d log %v, want %v", id, got, want)
+		}
+		if s[id].commit != 3 {
+			t.Fatalf("S%d commitIndex %d, want 3", id, s[id].commit)
+		}
+		if got := pairsOf(nw.applied[id]); !slices.Equal(got, want) {
+			t.Fatalf("S%d applied %v, want %v (X must never be applied)", id, got, want)
+		}
+	}
+}
+
+// figure8ToC builds the 5-node cluster of TestFigure8 (one entry per
+// append, so the script can deliver X without S1's no-op; mutate, if
+// non-nil, adjusts each config further) and runs steps (a) to (c): X =
+// (2, t1) ends up on a majority while S1 leads term 3, and S5 holds (2, t2).
+func figure8ToC(t *testing.T, mutate func(*Config)) *network {
+	t.Helper()
+	nw := newNetworkFrom(t, 5, nil, func(c *Config) {
+		c.MaxEntriesPerMsg = 1
+		if mutate != nil {
+			mutate(c)
+		}
+	})
 	s := nw.nodes
 	link := func(a, b ID, up bool) { nw.cut[[2]ID{a, b}], nw.cut[[2]ID{b, a}] = !up, !up }
 
@@ -253,15 +293,15 @@ func TestFigure8(t *testing.T) {
 	if holders < s[1].quorum() {
 		t.Fatalf("(c) only %d nodes acknowledged X; the scenario needs a majority", holders)
 	}
-	// A rule that counted replicas alone would commit X here.
-	for _, id := range nw.ids {
-		if s[id].commit >= 2 {
-			t.Fatalf("(c) S%d committed index %d: X (term 1) was committed by counting replicas", id, s[id].commit)
-		}
-	}
+	return nw
+}
 
-	// (d) S1 crashes again. S5 restarts, wins term 4 with votes from S2, S3
-	// and S4 (its last term 2 beats their last term 1) and overwrites X.
+// figure8D runs step (d) of TestFigure8: S1 crashes again, and S5 wins term
+// 4 with votes from S2, S3 and S4 (its last term 2 beats their last term
+// 1) and overwrites X.
+func figure8D(t *testing.T, nw *network) {
+	t.Helper()
+	s := nw.nodes
 	nw.heal()
 	nw.isolate(1)
 	s[5].Tick() // its term-2 heartbeat meets term 3 and S5 steps down
@@ -270,25 +310,6 @@ func TestFigure8(t *testing.T) {
 	nw.settle()
 	if s[5].role != RoleLeader || s[5].term != 4 {
 		t.Fatalf("(d) S5: role %v term %d, want leader of term 4", s[5].role, s[5].term)
-	}
-
-	// Heal everything; S1 learns it was deposed and is repaired too.
-	nw.heal()
-	for range 2 {
-		s[5].Tick()
-		nw.settle()
-	}
-	want := [][2]uint64{{1, 1}, {2, 2}, {3, 4}}
-	for _, id := range nw.ids {
-		if got := pairsOf(s[id].log.entries); !slices.Equal(got, want) {
-			t.Fatalf("S%d log %v, want %v", id, got, want)
-		}
-		if s[id].commit != 3 {
-			t.Fatalf("S%d commitIndex %d, want 3", id, s[id].commit)
-		}
-		if got := pairsOf(nw.applied[id]); !slices.Equal(got, want) {
-			t.Fatalf("S%d applied %v, want %v (X must never be applied)", id, got, want)
-		}
 	}
 }
 

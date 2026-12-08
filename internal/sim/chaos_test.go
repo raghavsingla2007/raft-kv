@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/raghavsingla2007/raft-kv/internal/client/clientsm"
+	"github.com/raghavsingla2007/raft-kv/internal/raft"
 	"github.com/raghavsingla2007/raft-kv/internal/sim/invariants"
 )
 
@@ -70,13 +71,16 @@ func TestChaosProfile_ValidateRejectsBadValues(t *testing.T) {
 		{"no lin timeout", func(p *ChaosProfile) { p.LinTimeout = 0 }},
 		{"no nemesis interval", func(p *ChaosProfile) { p.Nemesis.IntervalMin = 0 }},
 		{"all weights zero", func(p *ChaosProfile) {
-			p.Nemesis.CrashWeight, p.Nemesis.PartitionWeight, p.Nemesis.WeatherWeight, p.Nemesis.DiskWeight = 0, 0, 0, 0
+			n := &p.Nemesis
+			n.CrashWeight, n.PauseWeight, n.PartitionWeight, n.WeatherWeight, n.DiskWeight = 0, 0, 0, 0, 0
 		}},
 		{"majority down", func(p *ChaosProfile) { p.Nemesis.MaxDown = p.Cluster.Nodes }},
-		{"bad percent", func(p *ChaosProfile) { p.Nemesis.LeaderCrashPercent = 101 }},
+		{"bad percent", func(p *ChaosProfile) { p.Nemesis.LeaderPercent = 101 }},
 		{"bad delay bound", func(p *ChaosProfile) { p.Nemesis.DelayMaxMicros = 1 }},
 		{"bad loss bound", func(p *ChaosProfile) { p.Nemesis.LossMaxPercent = -1 }},
 		{"bad slow disk", func(p *ChaosProfile) { p.Nemesis.SlowDisk.MaxMicros = -1 }},
+		{"bad pause", func(p *ChaosProfile) { p.Nemesis.PauseMax = p.Nemesis.PauseMin - 1 }},
+		{"bad batch size", func(p *ChaosProfile) { p.Cluster.BatchSizes = []int{0} }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -96,15 +100,18 @@ func TestChaosProfile_ValidateRejectsBadValues(t *testing.T) {
 // chaosSeeds() seeds: every run passes, and together they inject every
 // fault of docs/PLAN.md §7.3: crashes of the leader and of followers in
 // both crash modes, including crashes between Save and sync completion,
-// restarts, every partition kind, heals, network and disk weather.
+// restarts, pauses of the leader and of followers, every partition kind,
+// heals, network and disk weather; and every batch size is drawn.
 func TestChaos_ProfilesPassAndInjectEveryFault(t *testing.T) {
 	for _, name := range ChaosProfileNames() {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			p := mustChaosProfile(t, name)
 			var f FaultStats
+			batches := map[int]int{}
 			for seed := uint64(1); seed <= chaosSeeds(); seed++ {
 				r := runChaos(t, RunOptions{Seed: seed, Profile: p})
+				batches[r.MaxEntriesPerMsg]++
 				if !r.Pass() {
 					t.Fatalf("%s\n%s", ReproLine(r, "test", "go"), r.Error)
 				}
@@ -124,8 +131,14 @@ func TestChaos_ProfilesPassAndInjectEveryFault(t *testing.T) {
 					t.Fatalf("no %v partition", PartitionKind(k))
 				}
 			}
-			if f.LeaderCrashes == 0 || f.Restarts == 0 || f.Heals == 0 || f.Weather == 0 || f.DiskWeather == 0 {
+			if f.LeaderCrashes == 0 || f.Restarts == 0 || f.Pauses == f.LeaderPauses || f.LeaderPauses == 0 ||
+				f.Heals == 0 || f.Weather == 0 || f.DiskWeather == 0 {
 				t.Fatalf("missing faults: %+v", f)
+			}
+			for _, b := range p.Cluster.BatchSizes {
+				if batches[b] == 0 {
+					t.Fatalf("batch size %d never drawn: %v", b, batches)
+				}
 			}
 		})
 	}
@@ -391,5 +404,62 @@ func TestDeterminism_Chaos(t *testing.T) {
 				seen[a.TraceHash] = seed
 			}
 		})
+	}
+}
+
+// TestSim_PausedNodeHandlesItsBacklogLate: a paused leader sends nothing,
+// applies nothing and keeps believing it leads while the others elect a new
+// leader; on resume it handles the messages that waited, learns the new
+// term and steps down, and catches up.
+func TestSim_PausedNodeHandlesItsBacklogLate(t *testing.T) {
+	for seed := uint64(1); seed <= 10; seed++ {
+		sentByPaused := 0
+		var paused raft.ID // set while the node is paused
+		s, err := New(Config{Seed: seed, Profile: mustProfile(t, "calm"), OnSend: func(_ int64, m raft.Message) {
+			if paused != raft.None && m.From == paused {
+				sentByPaused++
+			}
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := waitLeader(t, s, 10*second, nil)
+		oldTerm := s.Status(old).Term
+		if err := s.Pause(old); err != nil {
+			t.Fatal(err)
+		}
+		paused = old
+		before := s.Status(old)
+		next := waitLeader(t, s, s.now+5*second, func(id raft.ID) bool { return id != old })
+		for i := range 20 {
+			if _, _, err := s.Propose(next, rawCommand(i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.RunFor(second); err != nil {
+			t.Fatal(err)
+		}
+		if st := s.Status(old); st != before || sentByPaused != 0 || !s.Paused(old) {
+			t.Fatalf("seed %d: paused node changed: %+v -> %+v, sent %d messages", seed, before, st, sentByPaused)
+		}
+		s.Resume(old)
+		paused = raft.None
+		ok, err := s.RunUntilCond(s.now+5*second, func() bool {
+			st, ls := s.Status(old), s.Status(next)
+			a, _ := s.Applied(old)
+			return st.Role == raft.RoleFollower && st.Term > oldTerm && a == ls.Commit && ls.Commit > before.Commit
+		})
+		if err != nil || !ok {
+			t.Fatalf("seed %d: resumed node did not step down and catch up (err %v): %+v", seed, err, s.Status(old))
+		}
+		if err := s.Pause(old); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Crash(old, 0); err != nil || s.Paused(old) {
+			t.Fatalf("seed %d: crash of a paused node: %v, paused %v", seed, err, s.Paused(old))
+		}
+		if err := s.Pause(old); err != ErrNodeDown {
+			t.Fatalf("Pause of a crashed node = %v, want ErrNodeDown", err)
+		}
 	}
 }

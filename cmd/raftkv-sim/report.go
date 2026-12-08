@@ -22,7 +22,7 @@ import (
 func runMany(o options, prof sim.ChaosProfile, src bench.Source, lo, hi uint64, stdout, stderr io.Writer) int {
 	var jobs []job
 	for seed := lo; seed <= hi; seed++ {
-		jobs = append(jobs, job{Seed: seed, Profile: prof.Name})
+		jobs = append(jobs, job{Seed: seed, Profile: prof.Name, Knob: o.knob})
 	}
 	start := time.Now()
 	var results []sim.RunResult
@@ -236,7 +236,11 @@ func saveFailure(o options, prof sim.ChaosProfile, res sim.RunResult) error {
 	if err := os.MkdirAll(o.failures, 0o755); err != nil {
 		return err
 	}
-	base := filepath.Join(o.failures, fmt.Sprintf("%s-seed%d", res.Profile, res.Seed))
+	name := fmt.Sprintf("%s-seed%d", res.Profile, res.Seed)
+	if res.Knob != "" {
+		name = fmt.Sprintf("%s-%s-seed%d", res.Profile, res.Knob, res.Seed)
+	}
+	base := filepath.Join(o.failures, name)
 	f, err := os.Create(base + ".trace.gz")
 	if err != nil {
 		return err
@@ -245,7 +249,7 @@ func saveFailure(o options, prof sim.ChaosProfile, res sim.RunResult) error {
 	zw := gzip.NewWriter(f)
 	tail := &lineTail{max: traceTailLines}
 	bw := bufio.NewWriter(io.MultiWriter(zw, tail))
-	replay, err := sim.RunChaos(sim.RunOptions{Seed: res.Seed, Profile: prof, LinTimeout: o.linTimeout, Trace: bw})
+	replay, err := sim.RunChaos(sim.RunOptions{Seed: res.Seed, Profile: prof, Knob: res.Knob, LinTimeout: o.linTimeout, Trace: bw})
 	if err != nil {
 		return err
 	}

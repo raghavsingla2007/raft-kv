@@ -7,7 +7,18 @@ cd "$(dirname "$0")/.."
 # Pinned in docs/PLAN.md §12.
 STATICCHECK_VERSION="0.8.2"
 
-step() { printf '\n==> %s\n' "$1"; }
+# step starts a step; each step's wall time is printed when the next one
+# starts, and the total at the end (docs/PLAN.md §7.8 records them).
+CUR=""
+STEP_START=$SECONDS
+step() {
+	if [ -n "$CUR" ]; then
+		printf 'time: %s took %ds\n' "$CUR" $((SECONDS - STEP_START))
+	fi
+	CUR="$1"
+	STEP_START=$SECONDS
+	printf '\n==> %s\n' "$1"
+}
 
 step "1/8 gofmt"
 unformatted="$(gofmt -l .)"
@@ -56,11 +67,10 @@ go test -count=1 ./...
 step "7/8 harness self-test (raftbugs build)"
 go test -tags raftbugs -count=1 -run '^TestHarnessCatches_' ./...
 
+# 50 seeds of the smoke profile (10 s of virtual chaos each) on a process
+# pool, without -race for speed. Any non-PASS result fails the step.
 step "8/8 chaos smoke"
-if [ -d cmd/raftkv-sim ]; then
-	go run ./cmd/raftkv-sim -seeds 1-50 -profile smoke
-else
-	echo "SKIP chaos smoke: cmd/raftkv-sim does not exist yet (task 4.1)"
-fi
+go run ./cmd/raftkv-sim -seeds 1-50 -profile smoke
 
-printf '\ncheck: all steps passed\n'
+step "done"
+printf 'check: all steps passed in %ds\n' "$SECONDS"

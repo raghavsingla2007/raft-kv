@@ -1,6 +1,9 @@
 package raft
 
-import "fmt"
+import (
+	"fmt"
+	"sort"
+)
 
 // raftLog is the in-memory log: entries after the snapshot, plus bookkeeping
 // for what has been made durable by the driver.
@@ -70,6 +73,24 @@ func (l *raftLog) term(i uint64) (t uint64, ok bool) {
 	default:
 		return l.entries[i-l.firstIndex()].Term, true
 	}
+}
+
+// firstIndexOfTerm returns the first index holding an entry of term t,
+// given that the entry at index i has term t. Terms never decrease along
+// the log, so a binary search finds it.
+func (l *raftLog) firstIndexOfTerm(t, i uint64) uint64 {
+	k := sort.Search(int(i-l.snapIndex), func(j int) bool { return l.entries[j].Term >= t })
+	return l.firstIndex() + uint64(k)
+}
+
+// lastIndexOfTerm returns the last index holding an entry of term t. ok is
+// false if the log holds no entry of that term.
+func (l *raftLog) lastIndexOfTerm(t uint64) (i uint64, ok bool) {
+	k := sort.Search(len(l.entries), func(j int) bool { return l.entries[j].Term > t })
+	if k == 0 || l.entries[k-1].Term != t {
+		return 0, false
+	}
+	return l.firstIndex() + uint64(k-1), true
 }
 
 // slice returns the entries with indices in [lo, hi). The result aliases the

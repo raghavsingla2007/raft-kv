@@ -318,3 +318,136 @@ func TestFigure7(t *testing.T) {
 		}
 	}
 }
+
+// TestFastBackup_FollowerReportsConflict: a reject carries conflictIndex and
+// conflictTerm (end of §5.3).
+func TestFastBackup_FollowerReportsConflict(t *testing.T) {
+	// The follower's log: terms 1 2 2 2 3 3 (indices 1..6).
+	base := []uint64{1, 2, 2, 2, 3, 3}
+	tests := []struct {
+		name          string
+		prevIndex     uint64
+		prevTerm      uint64
+		wantConflictI uint64
+		wantConflictT uint64
+	}{
+		{"log too short", 9, 4, 7, 0},
+		{"log too short by one", 7, 3, 7, 0},
+		{"conflict in the middle of a term", 3, 4, 2, 2},
+		{"conflict at the last entry of a term", 4, 4, 2, 2},
+		{"conflict at the first entry of a term", 5, 4, 5, 3},
+		{"conflict at the last entry", 6, 4, 5, 3},
+		{"conflict at index 1", 1, 4, 1, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n := newFollower(t, 3, logOf(base...))
+			resp := appReply(t, n, Message{From: 2, Term: 4, PrevLogIndex: tt.prevIndex, PrevLogTerm: tt.prevTerm})
+			if resp.Success {
+				t.Fatal("append with a mismatched prev entry succeeded")
+			}
+			if resp.ConflictIndex != tt.wantConflictI || resp.ConflictTerm != tt.wantConflictT {
+				t.Fatalf("conflict = (index %d, term %d), want (%d, %d)", resp.ConflictIndex, resp.ConflictTerm, tt.wantConflictI, tt.wantConflictT)
+			}
+			if got := termsOf(n); !slices.Equal(got, base) {
+				t.Fatalf("a rejected append changed the log to %v", got)
+			}
+		})
+	}
+}
+
+// TestFastBackup_LeaderMovesNextIndex: on a reject the leader resumes after
+// its last entry of the conflicting term if it has one, otherwise at
+// conflictIndex; never below match+1 and always below the old nextIndex.
+func TestFastBackup_LeaderMovesNextIndex(t *testing.T) {
+	// The leader's log: terms 1 1 2 2 4 4 4 (indices 1..7), term 5.
+	leaderLog := []uint64{1, 1, 2, 2, 4, 4, 4}
+	tests := []struct {
+		name      string
+		match     uint64
+		next      uint64
+		conflictI uint64
+		conflictT uint64
+		wantNext  uint64
+	}{
+		{"follower log too short", 0, 8, 3, 0, 3},
+		{"leader has the conflicting term", 0, 8, 2, 2, 5},
+		{"conflicting term absent from the leader", 0, 8, 3, 3, 3},
+		{"conflicting term absent, below a later term", 0, 6, 5, 3, 5},
+		{"never below match+1", 5, 8, 2, 2, 6},
+		{"never below match+1 for a stale reject", 5, 8, 1, 0, 6},
+		{"a stale reject still moves next back", 0, 4, 6, 4, 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n, err := NewNode(testConfig(1, 3), RestoredState{HardState: HardState{Term: 5}, Entries: logOf(leaderLog...)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			n.vote = 1
+			n.becomeLeader()
+			takeMessages(n)
+			last := n.log.lastIndex()
+			pr := &n.prs[1]
+			// Indices beyond the original log (an entry the election may
+			// have appended) do not change the expectations.
+			pr.match, pr.next = tt.match, min(tt.next, last+1)
+			mustStep(t, n, Message{Type: MsgAppResp, From: 2, To: 1, Term: 5, ConflictIndex: tt.conflictI, ConflictTerm: tt.conflictT})
+			if pr.next != tt.wantNext {
+				t.Fatalf("nextIndex = %d, want %d", pr.next, tt.wantNext)
+			}
+			apps := appsTo(takeMessages(n), 2)
+			if len(apps) != 1 || apps[0].PrevLogIndex != tt.wantNext-1 {
+				t.Fatalf("resent %+v, want one append after prev %d", apps, tt.wantNext-1)
+			}
+		})
+	}
+}
+
+// TestFastBackup_RoundTripsScaleWithConflictingTerms repairs follower logs
+// that diverge from the leader's over many entries and counts the rejects
+// the follower sends: one per conflicting term (plus one if the log is too
+// short), not one per entry.
+func TestFastBackup_RoundTripsScaleWithConflictingTerms(t *testing.T) {
+	repeat := func(term uint64, k int) []uint64 { return slices.Repeat([]uint64{term}, k) }
+	cat := func(parts ...[]uint64) []uint64 { return slices.Concat(parts...) }
+	tests := []struct {
+		name        string
+		leader      []uint64
+		follower    []uint64
+		wantRejects int
+	}{
+		{"100 entries of one conflicting term", cat(repeat(1, 1), repeat(3, 100)), cat(repeat(1, 1), repeat(2, 100)), 1},
+		{"two conflicting terms of 50 entries", cat(repeat(1, 1), repeat(5, 100)), cat(repeat(1, 1), repeat(2, 50), repeat(3, 50)), 2},
+		{"follower 90 entries short", repeat(1, 100), repeat(1, 10), 1},
+		{"too short, then a term the leader has", cat(repeat(1, 1), repeat(2, 10), repeat(4, 90)), cat(repeat(1, 1), repeat(2, 60)), 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nw := newNetworkFrom(t, 2, func(id ID) RestoredState {
+				terms := tt.leader
+				if id == 2 {
+					terms = tt.follower
+				}
+				return RestoredState{HardState: HardState{Term: terms[len(terms)-1]}, Entries: logOf(terms...)}
+			}, nil)
+			rejects := 0
+			nw.observe = func(m Message) {
+				if m.Type == MsgAppResp && !m.Success {
+					rejects++
+				}
+			}
+			tickUntilCampaign(t, nw.nodes[1])
+			nw.settle()
+			if nw.nodes[1].role != RoleLeader {
+				t.Fatal("node 1 did not win the election")
+			}
+			if !sameLog(nw.nodes[1], nw.nodes[2]) {
+				t.Fatalf("follower log %v, want the leader's %v", termsOf(nw.nodes[2]), termsOf(nw.nodes[1]))
+			}
+			if rejects != tt.wantRejects {
+				t.Fatalf("follower sent %d rejects, want %d (one per conflicting term)", rejects, tt.wantRejects)
+			}
+		})
+	}
+}

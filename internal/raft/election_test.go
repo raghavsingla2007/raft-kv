@@ -13,6 +13,8 @@ type network struct {
 	ids   []ID
 	nodes map[ID]*Node
 	cut   map[[2]ID]bool // directed links that drop messages
+	// observe, if non-nil, sees every message that is delivered.
+	observe func(Message)
 }
 
 func newNetwork(t *testing.T, n int) *network {
@@ -74,6 +76,9 @@ func (nw *network) settle() {
 		for _, m := range inflight {
 			if nw.cut[[2]ID{m.From, m.To}] {
 				continue
+			}
+			if nw.observe != nil {
+				nw.observe(m)
 			}
 			if err := nw.nodes[m.To].Step(m); err != nil {
 				nw.t.Fatalf("Step(%+v): %v", m, err)

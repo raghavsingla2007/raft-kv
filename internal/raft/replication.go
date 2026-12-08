@@ -116,8 +116,19 @@ func (n *Node) handleApp(m Message) {
 	// Fig. 2 AppendEntries rule 2: reject if the log has no entry at
 	// prevLogIndex whose term matches prevLogTerm. Heartbeats take the same
 	// check (pitfall P12).
-	if t, ok := n.log.term(m.PrevLogIndex); !ok || t != m.PrevLogTerm {
-		n.send(Message{Type: MsgAppResp, To: m.From, Success: false})
+	//
+	// Fast backup (end of §5.3): the reject says where the leader should
+	// look next, so repairing a log takes one round trip per conflicting
+	// term instead of one per entry.
+	if m.PrevLogIndex > n.log.lastIndex() {
+		// Our log is too short: resume right after our last entry.
+		n.send(Message{Type: MsgAppResp, To: m.From, Success: false, ConflictIndex: n.log.lastIndex() + 1})
+		return
+	}
+	if t, _ := n.log.term(m.PrevLogIndex); t != m.PrevLogTerm {
+		// Report the conflicting term and the first index we hold of it.
+		n.send(Message{Type: MsgAppResp, To: m.From, Success: false,
+			ConflictTerm: t, ConflictIndex: n.log.firstIndexOfTerm(t, m.PrevLogIndex)})
 		return
 	}
 
@@ -171,9 +182,27 @@ func (n *Node) handleAppResp(m Message) error {
 		}
 		return nil
 	}
-	// Rejected: back up one entry (§5.3) and try again, but never below
-	// match+1, which a stale reply must not undo (P7).
-	pr.next = max(pr.match+1, pr.next-1)
+	// Rejected: move nextIndex back with fast backup (end of §5.3) and try
+	// again at once.
+	pr.next = n.backupNext(pr, m)
 	n.sendAppend(i)
 	return nil
+}
+
+// backupNext computes nextIndex after a reject (end of §5.3). If the leader
+// has entries of the follower's conflicting term, it resumes after the last
+// of them; otherwise it resumes at the follower's conflictIndex (for a log
+// that is too short, conflictTerm is 0 and conflictIndex is its end).
+//
+// The result is always below the current nextIndex, so every reject makes
+// progress, and never below match+1, which a stale or duplicated reject
+// must not undo (P7).
+func (n *Node) backupNext(pr *progress, m Message) uint64 {
+	next := m.ConflictIndex
+	if m.ConflictTerm != 0 {
+		if last, ok := n.log.lastIndexOfTerm(m.ConflictTerm); ok {
+			next = last + 1
+		}
+	}
+	return max(pr.match+1, min(next, pr.next-1))
 }

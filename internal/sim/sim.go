@@ -70,6 +70,9 @@ type Sim struct {
 	ids   []raft.ID
 	nodes []*simNode
 	net   *Net
+	// disk is the current sync latency: the profile's, unless a disk
+	// weather fault replaced it (docs/PLAN.md §7.3).
+	disk Latency
 
 	inv     *invariants.Checker
 	persist *persistChecker
@@ -80,6 +83,7 @@ type Sim struct {
 	work       Workload
 	history    []HistoryOp
 	unknownOps int
+	finalReads FinalReadStats
 	clientNet  clientNetStats
 	// staleApplies counts commands applied with an ErrStale result: delayed
 	// duplicates or stale retries that committed after their client moved
@@ -120,6 +124,7 @@ func New(cfg Config) (*Sim, error) {
 		prof:    p,
 		rng:     rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9e3779b97f4a7c15)),
 		net:     newNet(p.Nodes, p.Net),
+		disk:    p.Disk,
 		hash:    sha256.New(),
 		trace:   cfg.Trace,
 		onSend:  cfg.OnSend,
@@ -354,6 +359,9 @@ func (s *Sim) SetLink(from, to raft.ID, up bool) { s.net.SetLink(s.pos(from), s.
 // Heal restores every link.
 func (s *Sim) Heal() { s.net.Heal() }
 
+// SetDisk replaces the sync latency distribution (disk weather).
+func (s *Sim) SetDisk(l Latency) { s.disk = l }
+
 // TraceHash returns the hex SHA-256 of the trace so far. Two runs with the
 // same seed, profile, commit and Go version produce the same hash.
 func (s *Sim) TraceHash() string { return hex.EncodeToString(s.hash.Sum(nil)) }
@@ -496,7 +504,7 @@ func (s *Sim) pump(i int) {
 			s.fail(err)
 			return
 		}
-		lat = s.prof.Disk.draw(s.rng)
+		lat = s.disk.draw(s.rng)
 		replace := rd.TruncateFrom != 0 && len(rd.Entries) > 0
 		var keep []outMsg
 		for _, o := range nd.out {

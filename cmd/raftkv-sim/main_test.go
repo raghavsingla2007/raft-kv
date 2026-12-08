@@ -1,0 +1,162 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/raghavsingla2007/raft-kv/internal/bench"
+	"github.com/raghavsingla2007/raft-kv/internal/sim"
+)
+
+// TestMain lets the test binary act as a worker process: the pool starts
+// os.Executable() with workerEnv set, which here is the test binary.
+func TestMain(m *testing.M) {
+	if os.Getenv(workerEnv) == "1" {
+		os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+	}
+	os.Exit(m.Run())
+}
+
+func TestParseSeeds(t *testing.T) {
+	tests := []struct {
+		in     string
+		lo, hi uint64
+		ok     bool
+	}{
+		{"1-50", 1, 50, true},
+		{"7", 7, 7, true},
+		{"3-3", 3, 3, true},
+		{"0-5", 0, 0, false},
+		{"5-1", 0, 0, false},
+		{"a-b", 0, 0, false},
+		{"1-", 0, 0, false},
+		{"", 0, 0, false},
+	}
+	for _, tt := range tests {
+		lo, hi, err := parseSeeds(tt.in)
+		if (err == nil) != tt.ok || lo != tt.lo || hi != tt.hi {
+			t.Fatalf("parseSeeds(%q) = %d, %d, %v; want %d, %d, ok=%v", tt.in, lo, hi, err, tt.lo, tt.hi, tt.ok)
+		}
+	}
+}
+
+func TestParseFlags_NeedsExactlyOneSeedMode(t *testing.T) {
+	for _, args := range [][]string{{}, {"-seed", "1", "-seeds", "1-2"}, {"-seeds", "1-2", "-j", "0"}, {"-seed", "1", "extra"}} {
+		if _, err := parseFlags(args, &bytes.Buffer{}); err == nil {
+			t.Fatalf("parseFlags(%v) accepted", args)
+		}
+	}
+	if _, err := parseFlags([]string{"-seed", "1"}, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPercentile_NearestRank(t *testing.T) {
+	xs := make([]float64, 100)
+	for i := range xs {
+		xs[i] = float64(i + 1) // 1..100
+	}
+	tests := []struct {
+		q    float64
+		want float64
+	}{{10, 10}, {50, 50}, {99, 99}, {100, 100}, {0.5, 1}}
+	for _, tt := range tests {
+		if got := percentile(xs, tt.q); got != tt.want {
+			t.Fatalf("percentile(1..100, %v) = %v, want %v", tt.q, got, tt.want)
+		}
+	}
+	d := newDist([]float64{5, 1, 3})
+	if d.Min != 1 || d.Median != 3 || d.Max != 5 || d.N != 3 {
+		t.Fatalf("newDist = %+v", d)
+	}
+	if d := newDist(nil); d != (dist{}) {
+		t.Fatalf("newDist(nil) = %+v", d)
+	}
+}
+
+func TestReport_CountsEveryCategoryAndLowCoverage(t *testing.T) {
+	prof, err := sim.LookupChaosProfile("smoke")
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := []sim.RunResult{
+		{Seed: 3, Profile: "smoke", Category: sim.CategoryPass, CompletedOps: 300, OpsPerKey: []int{40, 50}, LinMicros: 2000},
+		{Seed: 1, Profile: "smoke", Category: sim.CategorySafety, Detail: "LeaderCompleteness", CompletedOps: 5},
+		{Seed: 2, Profile: "smoke", Category: sim.CategoryLinUnknown, CompletedOps: 200, UnknownOps: 4},
+	}
+	r := newReport(prof, bench.Source{Commit: "abcdef0123"}, bench.Host{Go: "go1.27.4"}, options{workers: 2}, 1, 3, results, 0)
+	if len(r.Counts) != len(sim.Categories()) || r.Counts[sim.CategoryPass] != 1 || r.Counts[sim.CategorySafety] != 1 ||
+		r.Counts[sim.CategoryLinUnknown] != 1 || r.Counts[sim.CategoryPanic] != 0 {
+		t.Fatalf("counts = %v", r.Counts)
+	}
+	if r.LowCoverage != 1 || r.SafetyByProperty["LeaderCompleteness"] != 1 {
+		t.Fatalf("low coverage %d, safety %v", r.LowCoverage, r.SafetyByProperty)
+	}
+	if len(r.Failures) != 2 || r.Failures[0].Seed != 1 || !strings.Contains(r.Failures[0].Repro, "-seed 1 -profile smoke") ||
+		!strings.Contains(r.Failures[0].Repro, "commit abcdef0, go1.27.4") {
+		t.Fatalf("failures = %+v", r.Failures)
+	}
+	if r.CompletedOpsPerRun.Min != 5 || r.CompletedOpsPerRun.Max != 300 || r.OpsPerKey.Max != 50 || r.PorcupineMs.Max != 2 {
+		t.Fatalf("distributions: completed %+v, per key %+v, porcupine %+v", r.CompletedOpsPerRun, r.OpsPerKey, r.PorcupineMs)
+	}
+}
+
+func TestLineTail_KeepsLastLines(t *testing.T) {
+	tl := &lineTail{max: 3}
+	for i := range 10 {
+		tl.Write([]byte(strings.Repeat("x", i) + "\n"))
+	}
+	if got := tl.String(); got != "xxxxxxx\nxxxxxxxx\nxxxxxxxxx\n" {
+		t.Fatalf("tail = %q", got)
+	}
+}
+
+// TestRun_SeedsThroughProcessPool runs a few smoke seeds through the worker
+// pool end to end and checks the printed repro lines and the results file.
+func TestRun_SeedsThroughProcessPool(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "results.json")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"-seeds", "1-4", "-profile", "smoke", "-j", "2", "-out", out, "-failures", ""}, nil, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit %d\nstdout:\n%s\nstderr:\n%s", code, &stdout, &stderr)
+	}
+	for seed := 1; seed <= 4; seed++ {
+		want := "go run ./cmd/raftkv-sim -seed " + string(rune('0'+seed)) + " -profile smoke   # commit "
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("no repro line for seed %d in:\n%s", seed, &stdout)
+		}
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rep report
+	if err := json.Unmarshal(data, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Runs != 4 || rep.Counts[sim.CategoryPass] != 4 || rep.Seeds != "1-4" || rep.Host.Go == "" || rep.Source.Commit == "" {
+		t.Fatalf("report: runs %d counts %v seeds %s host %+v source %+v", rep.Runs, rep.Counts, rep.Seeds, rep.Host, rep.Source)
+	}
+	if rep.CompletedOpsPerRun.Median < sim.LowCoverageOps {
+		t.Fatalf("median completed ops %v", rep.CompletedOpsPerRun.Median)
+	}
+}
+
+// TestRun_OneSeedInProcess runs one seed with a trace file.
+func TestRun_OneSeedInProcess(t *testing.T) {
+	trace := filepath.Join(t.TempDir(), "run.trace")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"-seed", "2", "-profile", "smoke", "-trace", trace}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d\n%s\n%s", code, &stdout, &stderr)
+	}
+	if !strings.Contains(stdout.String(), "result=PASS") {
+		t.Fatalf("stdout:\n%s", &stdout)
+	}
+	if fi, err := os.Stat(trace); err != nil || fi.Size() == 0 {
+		t.Fatalf("trace file: %v", err)
+	}
+}

@@ -2,6 +2,9 @@ package sim
 
 import "github.com/raghavsingla2007/raft-kv/internal/raft"
 
+// second is one second of virtual time, in microseconds.
+const second = int64(1_000_000)
+
 type eventKind uint8
 
 const (

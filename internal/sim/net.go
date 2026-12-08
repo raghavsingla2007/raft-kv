@@ -46,6 +46,45 @@ func (n *Net) Heal() {
 	}
 }
 
+// Split cuts every link, in both directions, between the positions in group
+// and the others. Links inside each side are left as they are.
+func (n *Net) Split(group []int) {
+	in := make([]bool, len(n.up))
+	for _, i := range group {
+		in[i] = true
+	}
+	for i := range n.up {
+		for j := range n.up {
+			if in[i] != in[j] {
+				n.up[i][j] = false
+			}
+		}
+	}
+}
+
+// CutOutbound cuts every link from position i to the others: i still hears
+// the cluster, but nobody hears i.
+func (n *Net) CutOutbound(i int) {
+	for j := range n.up {
+		if j != i {
+			n.up[i][j] = false
+		}
+	}
+}
+
+// CutInbound cuts every link from the others to position i: i is heard,
+// but hears nobody.
+func (n *Net) CutInbound(i int) {
+	for j := range n.up {
+		if j != i {
+			n.up[j][i] = false
+		}
+	}
+}
+
+// Weather returns the current network weather.
+func (n *Net) Weather() NetWeather { return n.weather }
+
 // SetWeather replaces the network weather.
 func (n *Net) SetWeather(w NetWeather) { n.weather = w }
 

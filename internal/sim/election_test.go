@@ -8,8 +8,6 @@ import (
 	"github.com/raghavsingla2007/raft-kv/internal/sim/invariants"
 )
 
-const second = int64(1_000_000) // virtual microseconds
-
 // statusView is an invariants.NodeView of a node with an empty log.
 type statusView struct{ st raft.Status }
 

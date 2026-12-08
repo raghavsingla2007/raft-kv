@@ -87,6 +87,11 @@ type simClient struct {
 	sm  *clientsm.Client
 	// cur is the history entry of the outstanding operation.
 	cur *HistoryOp
+	// finalKeys are the keys this client still has to read in the final
+	// reads of the settle phase (StartFinalReads), in order.
+	finalKeys []string
+	// inFinal is true while the outstanding operation is a final read.
+	inFinal bool
 }
 
 // clientReq is a client request on its way to a server.
@@ -142,18 +147,52 @@ func (s *Sim) AddClients(w Workload) error {
 }
 
 // ClientsIdle reports whether no client has an operation outstanding and
-// no client will start one (the workload's Stop time has passed).
+// no client will start one (the workload's Stop time has passed and no
+// final read is queued).
 func (s *Sim) ClientsIdle() bool {
 	if s.now < s.work.Stop {
 		return len(s.clients) == 0
 	}
 	for _, c := range s.clients {
-		if c.sm.Busy() {
+		if c.sm.Busy() || len(c.finalKeys) > 0 {
 			return false
 		}
 	}
 	return true
 }
+
+// StartFinalReads queues a Get of every key of the workload's keyspace,
+// spread over the clients in key order, and starts them on idle clients
+// (docs/PLAN.md §7.3, settle phase). Each client reads its keys one at a
+// time through the normal client path, so the reads go into the history
+// and Porcupine checks them. It must be called after the workload's Stop
+// time; FinalReads reports the outcome.
+func (s *Sim) StartFinalReads() error {
+	if s.now < s.work.Stop || len(s.clients) == 0 {
+		return fmt.Errorf("sim: final reads before the workload stopped")
+	}
+	for k := range s.work.Keys {
+		c := s.clients[k%len(s.clients)]
+		c.finalKeys = append(c.finalKeys, fmt.Sprintf("k%d", k))
+		s.finalReads.Queued++
+	}
+	for _, c := range s.clients {
+		if len(c.finalKeys) > 0 && !c.sm.Busy() {
+			s.schedule(&event{at: s.now, kind: evClientStart, client: c.pos})
+		}
+	}
+	return nil
+}
+
+// FinalReadStats counts the final reads of the settle phase.
+type FinalReadStats struct {
+	// Queued final reads; OK completed with a result; Unknown completed
+	// without one (unknown Gets are dropped from the history).
+	Queued, OK, Unknown int
+}
+
+// FinalReads returns the final-read counts.
+func (s *Sim) FinalReads() FinalReadStats { return s.finalReads }
 
 // History returns the recorded client history (docs/PLAN.md §7.4) in
 // completion order, followed by the operations still outstanding, which
@@ -170,8 +209,19 @@ func (s *Sim) History() []HistoryOp {
 	return out
 }
 
-// clientStart starts client c's next operation, unless the workload is over.
+// clientStart starts client c's next operation: its next final read if
+// one is queued, otherwise a random operation unless the workload is over.
 func (s *Sim) clientStart(c *simClient) {
+	if c.sm.Busy() {
+		return // a start event that raced with StartFinalReads
+	}
+	if len(c.finalKeys) > 0 {
+		o := clientsm.Op{Kind: clientsm.Get, Key: c.finalKeys[0]}
+		c.finalKeys = c.finalKeys[1:]
+		c.inFinal = true
+		s.startOp(c, o)
+		return
+	}
 	if s.now >= s.work.Stop {
 		return
 	}
@@ -190,6 +240,11 @@ func (s *Sim) clientStart(c *simClient) {
 		// Unique values make a misplaced write visible in the history.
 		o.Value = []byte(fmt.Sprintf("c%d.%d", c.pos, s.rng.Uint32()))
 	}
+	s.startOp(c, o)
+}
+
+// startOp starts operation o on client c and records it in the history.
+func (s *Sim) startOp(c *simClient, o clientsm.Op) {
 	acts, err := c.sm.Start(s.now, o)
 	if err != nil {
 		s.fail(fmt.Errorf("client %d: %w", c.pos, err))
@@ -224,6 +279,14 @@ func (s *Sim) clientActions(c *simClient, acts []clientsm.Action) {
 func (s *Sim) clientComplete(c *simClient, a *clientsm.Complete) {
 	op := c.cur
 	c.cur = nil
+	if c.inFinal {
+		c.inFinal = false
+		if a.Outcome == clientsm.OutcomeOK {
+			s.finalReads.OK++
+		} else {
+			s.finalReads.Unknown++
+		}
+	}
 	if op == nil || op.Seq != a.Seq {
 		s.fail(fmt.Errorf("client %d: completion of seq %d does not match the outstanding op %+v", c.pos, a.Seq, op))
 		return

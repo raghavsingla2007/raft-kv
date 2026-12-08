@@ -3,6 +3,7 @@
 GO ?= go
 SEEDS ?= 1000
 PROFILE ?= chaos
+DATE ?= $(shell date +%Y-%m-%d)
 
 .PHONY: check test lint purity chaos-smoke chaos test-count
 
@@ -24,13 +25,12 @@ purity:
 
 ## chaos-smoke: the 50-seed chaos subset that runs in `make check`
 chaos-smoke:
-	@test -d cmd/raftkv-sim || { echo "cmd/raftkv-sim does not exist yet (task 4.1)"; exit 1; }
 	$(GO) run ./cmd/raftkv-sim -seeds 1-50 -profile smoke
 
-## chaos: the full chaos run, e.g. `make chaos SEEDS=1000 PROFILE=chaos`
+## chaos: the full chaos run, e.g. `make chaos SEEDS=1000 PROFILE=chaos`;
+## writes bench/results/<date>-chaos-<profile>.json (docs/PLAN.md §15)
 chaos:
-	@test -d cmd/raftkv-sim || { echo "cmd/raftkv-sim does not exist yet (task 4.1)"; exit 1; }
-	$(GO) run ./cmd/raftkv-sim -seeds 1-$(SEEDS) -profile $(PROFILE)
+	$(GO) run ./cmd/raftkv-sim -seeds 1-$(SEEDS) -profile $(PROFILE) -out bench/results/$(DATE)-chaos-$(PROFILE).json
 
 ## test-count: count top-level tests and subtests (from go test -json)
 test-count:

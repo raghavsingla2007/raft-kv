@@ -1,9 +1,10 @@
 {
   "schema": 1,
   "kind": "chaos",
-  "date": "2026-12-08T15:28:58+05:30",
+  "date": "2026-12-08T20:26:27+05:30",
   "source": {
-    "git_commit": "9c9802071b94bebbcccc42a8bdb50b0edc2fdd88",
+    "source_tree": "f2b71e63dbb978d2befd60a43af17984e92f285a",
+    "git_commit": "2700b3542a1f53a72b160910fb8da3fb5e5e94ef",
     "git_dirty": true
   },
   "host": {
@@ -100,84 +101,93 @@
     },
     "LinTimeout": 30000000000
   },
-  "seeds": "1-1000",
+  "seeds": "1-10000",
   "workers": 8,
-  "runs": 1000,
+  "runs": 10000,
   "counts": {
     "LINEARIZABILITY_UNKNOWN": 0,
     "LINEARIZABILITY_VIOLATION": 0,
     "LIVENESS_FAILURE": 0,
     "PANIC": 0,
-    "PASS": 1000,
+    "PASS": 10000,
     "SAFETY_VIOLATION": 0
   },
   "safety_by_property": {},
   "low_coverage": 0,
   "low_coverage_threshold": 10,
   "completed_ops_per_run": {
-    "min": 309,
-    "p10": 608,
-    "median": 848,
-    "p99": 1452,
-    "max": 1677,
-    "n": 1000
+    "min": 283,
+    "p10": 602,
+    "median": 858,
+    "p99": 1446,
+    "max": 2016,
+    "n": 10000
   },
   "unknown_ops_per_run": {
     "min": 0,
     "p10": 0,
-    "median": 1,
-    "p99": 6,
+    "median": 0,
+    "p99": 5,
     "max": 9,
-    "n": 1000
+    "n": 10000
   },
   "ops_per_key": {
-    "min": 18,
+    "min": 16,
     "p10": 49,
-    "median": 71,
+    "median": 72,
     "p99": 127,
-    "max": 163,
-    "n": 12000
+    "max": 185,
+    "n": 120000
   },
   "porcupine_ms": {
-    "min": 0.26,
-    "p10": 0.675,
-    "median": 1.689,
-    "p99": 39.181,
-    "max": 160.802,
-    "n": 1000
+    "min": 0.251,
+    "p10": 0.709,
+    "median": 1.747,
+    "p99": 50.743,
+    "max": 210.908,
+    "n": 10000
   },
   "run_wall_ms": {
-    "min": 54.843,
-    "p10": 90.773,
-    "median": 184.377,
-    "p99": 437.393,
-    "max": 644.145,
-    "n": 1000
+    "min": 53.705,
+    "p10": 98.377,
+    "median": 190.052,
+    "p99": 401.744,
+    "max": 625.909,
+    "n": 10000
   },
-  "wall_seconds": 23.556260458,
+  "pending_events_peak": {
+    "min": 189,
+    "p10": 325,
+    "median": 436,
+    "p99": 701,
+    "max": 843,
+    "n": 10000
+  },
+  "pending_events_budget": 100000,
+  "wall_seconds": 239.76919875,
   "faults_total": {
     "crashes": [
-      6291,
-      6334
+      63404,
+      63470
     ],
     "crashes_between_save_and_sync": [
-      3092,
-      3196
+      31699,
+      31778
     ],
-    "leader_crashes": 7121,
-    "restarts": 12625,
-    "pauses": 8315,
-    "leader_pauses": 4742,
+    "leader_crashes": 71788,
+    "restarts": 126874,
+    "pauses": 84909,
+    "leader_pauses": 47792,
     "partitions": [
-      1912,
-      1917,
-      1838,
-      1796,
-      1906
+      18566,
+      18407,
+      18693,
+      18639,
+      18492
     ],
-    "heals": 8984,
-    "weather": 9205,
-    "disk_weather": 4725
+    "heals": 89047,
+    "weather": 91933,
+    "disk_weather": 45960
   },
   "failures": [],
   "caveats": [

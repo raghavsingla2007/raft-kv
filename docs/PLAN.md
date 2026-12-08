@@ -361,13 +361,13 @@ The real server keeps a blocking fsync (§4.2): its `Save` returns only once the
 
 ### 5.1 Commands
 
-`Command{ClientID uint64, Seq uint64, Op ∈ {Get, Put, Delete, Noop}, Key string, Value []byte}`, encoded with a hand-written deterministic binary codec (length-prefixed fields, no maps). `Result{Value []byte, Found bool, Err}`.
+`Command{ClientID uint64, Seq uint64, Op ∈ {Get, Put, Delete}, Key string, Value []byte}`, encoded with a hand-written deterministic binary codec: `version u8 | op u8 | clientID u64 | seq u64 | len(key) u32 | key | len(value) u32 | value`, little-endian, no maps, no optional fields. Decoding is **strict and canonical**: it rejects unknown versions or ops, lengths that do not match the data, trailing bytes, `ClientID = 0`, `Seq = 0`, an empty key and a value on Get/Delete, so every accepted input re-encodes to exactly the same bytes. Go native fuzz tests check this (`FuzzCommandDecode`: never panics, accepted input round-trips; `FuzzCommandRoundTrip`: every valid command survives encode/decode); `make check` runs only their seed corpus. Applying bytes that do not decode returns `ErrBadCommand` and changes nothing. `Result{Value []byte, Found bool, Err error}` (`Err` is nil, `ErrStale` or `ErrBadCommand`). *(As built in 3.1: there is no KV-level `Noop` op; the leader's no-op is a raft `EntryNoop` entry, which drivers never hand to the state machine.)*
 
 ### 5.2 Sessions and exactly-once ([Thesis] §6.3)
 
 - The client picks a random 64-bit `ClientID` at startup (`crypto/rand` in real clients, the sim RNG in the simulator; decision D8). Collision risk is about n²/2⁶⁵, negligible at our scale. This avoids a `RegisterClient` log round-trip; a registered client ID is listed as an alternative in the interview guide.
 - The client has **one outstanding request at a time** and increments `Seq` for every new operation. A retry reuses the same `Seq`.
-- The state machine keeps `sessions[ClientID] = {LastSeq, LastResult}` **as part of the replicated state**, so it is applied deterministically on every replica and included in snapshots.
+- The state machine keeps `sessions[ClientID] = {LastSeq, LastResult}` **as part of the replicated state**, so it is applied deterministically on every replica and included in snapshots. `StateHash()` (FNV-1a 64) covers the key-value pairs in sorted key order and then the sessions in sorted client order, so replicas with the same state have the same hash regardless of map iteration order; replica convergence compares it (§7.5).
 - Apply of a command with sequence number `Seq`:
   - `Seq > LastSeq`: execute, then record `{LastSeq = Seq, LastResult}`. (Gaps are fine: an op whose outcome was unknown may never have been committed.)
   - `Seq == LastSeq`: a retry of the latest op; return `LastResult` without re-executing.

@@ -32,13 +32,16 @@ func newTestNode(t *testing.T, id ID, n int) *Node {
 	return nd
 }
 
-// forceLeader puts a node into the leader role directly, for tests of the
-// Ready contract that do not depend on elections.
+// forceLeader makes a node the leader of term directly, for tests that do
+// not depend on elections. Its first appends are dropped.
 func forceLeader(n *Node, term uint64) {
 	n.term = term
 	n.vote = n.id
-	n.role = RoleLeader
-	n.lead = n.id
+	n.becomeLeader()
+	n.msgs = nil
+	for i := range n.prs {
+		n.prs[i].inflight = false
+	}
 }
 
 func TestNewNode_ValidatesConfig(t *testing.T) {

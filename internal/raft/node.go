@@ -24,6 +24,7 @@ type Node struct {
 	role  Role
 	lead  ID
 	votes []voteState // candidate only: one slot per peer, by sorted position
+	prs   []progress  // leader only: one slot per peer, by sorted position
 
 	// Timers, counted in ticks (§5.2).
 	electionElapsed           int
@@ -131,6 +132,11 @@ func (n *Node) Step(m Message) error {
 	if _, ok := n.peerIndex(m.From); !ok {
 		return fmt.Errorf("raft: message from unknown node %d", m.From)
 	}
+	if m.Type == MsgApp {
+		if err := validateApp(m); err != nil {
+			return err
+		}
+	}
 	if !n.stepTerm(m) {
 		return nil
 	}
@@ -141,9 +147,11 @@ func (n *Node) Step(m Message) error {
 		n.handleVoteResp(m)
 	case MsgApp:
 		n.handleApp(m)
-	case MsgAppResp, MsgSnap, MsgSnapResp:
-		// Replication (chunk 2) and snapshots (chunk 7) handle these; the
-		// term rules above already applied.
+	case MsgAppResp:
+		return n.handleAppResp(m)
+	case MsgSnap, MsgSnapResp:
+		// Snapshots (chunk 7) handle these; the term rules above already
+		// applied.
 	default:
 		return fmt.Errorf("raft: unknown message type %v", m.Type)
 	}
@@ -163,6 +171,7 @@ func (n *Node) Propose(cmd []byte) (index, term uint64, err error) {
 		Data:  slices.Clone(cmd),
 	}
 	n.log.append(e)
+	n.sendToIdle()
 	return e.Index, e.Term, nil
 }
 

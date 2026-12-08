@@ -1,7 +1,5 @@
 package raft
 
-import "fmt"
-
 // voteState is a candidate's record of one peer's answer in this election.
 type voteState int8
 
@@ -34,6 +32,7 @@ func (n *Node) becomeFollower(term uint64, lead ID) {
 	n.role = RoleFollower
 	n.lead = lead
 	n.votes = nil
+	n.prs = nil
 }
 
 // campaign starts an election (§5.2): increment the term, vote for self,
@@ -44,6 +43,7 @@ func (n *Node) campaign() {
 	n.vote = n.id
 	n.role = RoleCandidate
 	n.lead = None
+	n.prs = nil
 	n.resetElectionTimer()
 	n.votes = make([]voteState, len(n.peers))
 	self, _ := n.peerIndex(n.id)
@@ -75,33 +75,17 @@ func (n *Node) grantedVotes() int {
 	return k
 }
 
-// becomeLeader takes over leadership of the current term and asserts it
-// right away with heartbeats (§5.2).
+// becomeLeader takes over leadership of the current term: it reinitializes
+// nextIndex and matchIndex (Fig. 2) and asserts leadership right away with
+// an append to every peer (§5.2).
 func (n *Node) becomeLeader() {
 	n.role = RoleLeader
 	n.lead = n.id
 	n.votes = nil
 	n.heartbeatElapsed = 0
 	n.electionElapsed = 0
-	n.broadcastHeartbeat()
-}
-
-// broadcastHeartbeat sends an empty MsgApp to every peer (§5.2). Heartbeats
-// are ordinary MsgApps (pitfall P12); replication fills in entries and the
-// per-follower prevLogIndex in task 2.1.
-func (n *Node) broadcastHeartbeat() {
-	for _, p := range n.peers {
-		if p == n.id {
-			continue
-		}
-		n.send(Message{
-			Type:         MsgApp,
-			To:           p,
-			PrevLogIndex: n.log.lastIndex(),
-			PrevLogTerm:  n.log.lastTerm(),
-			LeaderCommit: n.commit,
-		})
-	}
+	n.resetProgress()
+	n.bcastAppend()
 }
 
 // tickElection advances the election timer of a follower or candidate and
@@ -118,7 +102,7 @@ func (n *Node) tickHeartbeat() {
 	n.heartbeatElapsed++
 	if n.heartbeatElapsed >= n.cfg.HeartbeatTicks {
 		n.heartbeatElapsed = 0
-		n.broadcastHeartbeat()
+		n.bcastAppend()
 	}
 }
 
@@ -185,22 +169,4 @@ func (n *Node) handleVoteResp(m Message) {
 	if n.grantedVotes() >= n.quorum() {
 		n.becomeLeader()
 	}
-}
-
-// handleApp processes a MsgApp from the leader of the current term.
-func (n *Node) handleApp(m Message) {
-	switch n.role {
-	case RoleLeader:
-		panic(fmt.Sprintf("raft: invariant violated: node %d is leader of term %d and got MsgApp from leader %d", n.id, n.term, m.From))
-	case RoleCandidate:
-		// §5.2: a candidate that hears from a leader of its own term
-		// returns to follower.
-		n.becomeFollower(m.Term, m.From)
-	}
-	n.lead = m.From
-	// Fig. 2, Followers rule 2: a valid MsgApp from the current leader
-	// resets the election timer.
-	n.resetElectionTimer()
-	// The consistency check, append, commit update and reply land with
-	// replication in task 2.1.
 }

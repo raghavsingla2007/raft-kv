@@ -1,0 +1,320 @@
+package raft
+
+import (
+	"fmt"
+	"slices"
+	"testing"
+)
+
+// logOf builds a log whose entry i+1 has term terms[i]. Data encodes the
+// position and term, so entries of different terms never look alike.
+func logOf(terms ...uint64) []Entry {
+	ents := make([]Entry, len(terms))
+	for i, t := range terms {
+		ents[i] = Entry{Index: uint64(i + 1), Term: t, Data: []byte(fmt.Sprintf("%d@%d", i+1, t))}
+	}
+	return ents
+}
+
+// termsOf returns the terms of a node's log, in index order.
+func termsOf(n *Node) []uint64 {
+	out := make([]uint64, 0, len(n.log.entries))
+	for _, e := range n.log.entries {
+		out = append(out, e.Term)
+	}
+	return out
+}
+
+// sameLog reports whether two nodes hold identical logs (index, term, data).
+func sameLog(a, b *Node) bool {
+	return slices.EqualFunc(a.log.entries, b.log.entries, func(x, y Entry) bool {
+		return x.Index == y.Index && x.Term == y.Term && x.Type == y.Type && string(x.Data) == string(y.Data)
+	})
+}
+
+// newFollower returns node 1 of a 3-node cluster restored with the given
+// log and term; node 2 plays the leader in these tests.
+func newFollower(t *testing.T, term uint64, log []Entry) *Node {
+	t.Helper()
+	n, err := NewNode(testConfig(1, 3), RestoredState{HardState: HardState{Term: term}, Entries: log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// appReply delivers m and returns the node's single MsgAppResp.
+func appReply(t *testing.T, n *Node, m Message) Message {
+	t.Helper()
+	m.To = n.id
+	if m.Type == 0 {
+		m.Type = MsgApp
+	}
+	mustStep(t, n, m)
+	msgs := takeMessages(n)
+	if len(msgs) != 1 || msgs[0].Type != MsgAppResp {
+		t.Fatalf("replies = %+v, want one MsgAppResp", msgs)
+	}
+	return msgs[0]
+}
+
+// TestAppend_ConsistencyCheck covers Fig. 2 AppendEntries rules 2-4 on the
+// receiver, for appends with and without entries (heartbeats take the same
+// path, pitfall P12).
+func TestAppend_ConsistencyCheck(t *testing.T) {
+	// The follower's log: terms 1 1 2 2 (indices 1..4), currentTerm 2.
+	base := []uint64{1, 1, 2, 2}
+	tests := []struct {
+		name        string
+		prevIndex   uint64
+		prevTerm    uint64
+		ents        []Entry
+		wantSuccess bool
+		wantMatch   uint64
+		wantTerms   []uint64
+	}{
+		{"heartbeat at the last entry", 4, 2, nil, true, 4, base},
+		{"heartbeat in the middle keeps the suffix", 2, 1, nil, true, 2, base},
+		{"heartbeat from the start of the log", 0, 0, nil, true, 0, base},
+		{"heartbeat with prev beyond the log (P12)", 6, 3, nil, false, 0, base},
+		{"heartbeat with mismatched prev term (P12)", 4, 3, nil, false, 0, base},
+		{"append after the last entry", 4, 2, logOf(1, 1, 2, 2, 3)[4:], true, 5, []uint64{1, 1, 2, 2, 3}},
+		{"entries that already match are kept", 1, 1, logOf(1, 1, 2)[1:], true, 3, base},
+		{"conflict truncates from the first conflicting entry", 2, 1, logOf(1, 1, 3)[2:], true, 3, []uint64{1, 1, 3}},
+		{"mismatched prev term rejects and keeps the log", 3, 1, logOf(1, 1, 1, 3)[3:], false, 0, base},
+		{"prev beyond the log rejects", 5, 2, logOf(1, 1, 2, 2, 2, 3)[5:], false, 0, base},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n := newFollower(t, 2, logOf(base...))
+			// Entries in a test row carry term 3 at most.
+			resp := appReply(t, n, Message{From: 2, Term: 3, PrevLogIndex: tt.prevIndex, PrevLogTerm: tt.prevTerm, Entries: tt.ents})
+			if resp.Success != tt.wantSuccess || resp.MatchIndex != tt.wantMatch {
+				t.Fatalf("reply success=%v match=%d, want %v/%d", resp.Success, resp.MatchIndex, tt.wantSuccess, tt.wantMatch)
+			}
+			if resp.Term != 3 || n.lead != 2 {
+				t.Fatalf("reply term %d, lead %d; want term 3 and leader 2", resp.Term, n.lead)
+			}
+			if got := termsOf(n); !slices.Equal(got, tt.wantTerms) {
+				t.Fatalf("log terms = %v, want %v", got, tt.wantTerms)
+			}
+		})
+	}
+}
+
+// TestAppend_StaleShorterAppendDoesNotTruncate covers pitfall P8: delivering
+// AE(1..5) and then a stale AE(1..3) from the same leader must not truncate
+// entries 4..5, and must not ask the driver to truncate anything.
+func TestAppend_StaleShorterAppendDoesNotTruncate(t *testing.T) {
+	n := newFollower(t, 1, nil)
+	all := logOf(1, 1, 1, 1, 1)
+	resp := appReply(t, n, Message{From: 2, Term: 1, Entries: all})
+	if !resp.Success || resp.MatchIndex != 5 {
+		t.Fatalf("AE(1..5) reply = %+v, want success with match 5", resp)
+	}
+	mustStep(t, n, Message{Type: MsgApp, From: 2, To: 1, Term: 1, Entries: all[:3]})
+	rd := n.Ready()
+	if rd.TruncateFrom != 0 || len(rd.Entries) != 0 {
+		t.Fatalf("stale AE(1..3) produced TruncateFrom=%d Entries=%v, want neither", rd.TruncateFrom, rd.Entries)
+	}
+	if len(rd.Messages) != 1 || !rd.Messages[0].Success || rd.Messages[0].MatchIndex != 3 {
+		t.Fatalf("stale AE(1..3) reply = %+v, want success with match 3 (echoing the request)", rd.Messages)
+	}
+	n.Advance(rd)
+	if got := termsOf(n); !slices.Equal(got, []uint64{1, 1, 1, 1, 1}) {
+		t.Fatalf("log terms = %v, want five entries of term 1", got)
+	}
+}
+
+func TestAppend_RejectsMalformedMessages(t *testing.T) {
+	tests := []struct {
+		name string
+		m    Message
+	}{
+		{"index gap", Message{PrevLogIndex: 0, Entries: []Entry{{Index: 2, Term: 1}}}},
+		{"index does not follow prev", Message{PrevLogIndex: 3, PrevLogTerm: 1, Entries: []Entry{{Index: 3, Term: 1}}}},
+		{"decreasing terms", Message{Entries: []Entry{{Index: 1, Term: 2}, {Index: 2, Term: 1}}}},
+		{"term below prev term", Message{PrevLogIndex: 1, PrevLogTerm: 2, Entries: []Entry{{Index: 2, Term: 1}}}},
+		{"term above message term", Message{Entries: []Entry{{Index: 1, Term: 4}}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n := newFollower(t, 1, nil)
+			m := tt.m
+			m.Type, m.From, m.To, m.Term = MsgApp, 2, 1, 3
+			if err := n.Step(m); err == nil {
+				t.Fatal("Step accepted a malformed MsgApp")
+			}
+			if n.term != 1 || len(n.log.entries) != 0 {
+				t.Fatal("a malformed MsgApp changed the node's state")
+			}
+		})
+	}
+}
+
+// appsTo returns the MsgApps in msgs addressed to id.
+func appsTo(msgs []Message, id ID) []Message {
+	var out []Message
+	for _, m := range msgs {
+		if m.Type == MsgApp && m.To == id {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func entryRange(m Message) [2]uint64 {
+	if len(m.Entries) == 0 {
+		return [2]uint64{}
+	}
+	return [2]uint64{m.Entries[0].Index, m.Entries[len(m.Entries)-1].Index}
+}
+
+// TestLeader_OneBatchInFlight checks the flow control of §4.5 of the plan:
+// at most one batch carrying entries is in flight per follower; the next
+// batch leaves on a success reply, and the heartbeat resends from nextIndex.
+func TestLeader_OneBatchInFlight(t *testing.T) {
+	cfg := testConfig(1, 3)
+	cfg.MaxEntriesPerMsg = 2
+	n, err := NewNode(cfg, RestoredState{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forceLeader(n, 1)
+	start := n.log.lastIndex() // entries the election itself may have added
+	for range 5 {
+		if _, _, err := n.Propose([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	last := n.log.lastIndex()
+	apps := appsTo(takeMessages(n), 2)
+	if len(apps) != 1 || entryRange(apps[0]) != [2]uint64{1, min(2, start+1)} {
+		t.Fatalf("after 5 proposals sent %d appends to node 2 (first %v), want one batch starting at 1", len(apps), apps)
+	}
+
+	// The heartbeat resends from nextIndex with a full batch.
+	n.Tick()
+	apps = appsTo(takeMessages(n), 2)
+	if len(apps) != 1 || entryRange(apps[0]) != [2]uint64{1, 2} {
+		t.Fatalf("heartbeat sent %+v, want one append with entries 1..2", apps)
+	}
+
+	ack := func(match uint64) []Message {
+		mustStep(t, n, Message{Type: MsgAppResp, From: 2, To: 1, Term: 1, Success: true, MatchIndex: match})
+		return appsTo(takeMessages(n), 2)
+	}
+	if apps = ack(2); len(apps) != 1 || entryRange(apps[0]) != [2]uint64{3, 4} || apps[0].PrevLogIndex != 2 {
+		t.Fatalf("after ack(2) sent %+v, want entries 3..4 after prev 2", apps)
+	}
+	if apps = ack(2); len(apps) != 0 {
+		t.Fatalf("a duplicate ack(2) sent %+v, want nothing (batch 3..4 is in flight)", apps)
+	}
+	if apps = ack(4); len(apps) != 1 || entryRange(apps[0]) != [2]uint64{5, min(6, last)} {
+		t.Fatalf("after ack(4) sent %+v, want the next batch from 5", apps)
+	}
+	if apps = ack(last); len(apps) != 0 {
+		t.Fatalf("after acking everything sent %+v, want nothing", apps)
+	}
+	if pr := n.prs[1]; pr.match != last || pr.next != last+1 || pr.inflight {
+		t.Fatalf("progress = %+v, want match %d, next %d, nothing in flight", pr, last, last+1)
+	}
+	// A new proposal goes out at once to the idle follower.
+	if _, _, err := n.Propose([]byte("y")); err != nil {
+		t.Fatal(err)
+	}
+	if apps = appsTo(takeMessages(n), 2); len(apps) != 1 || entryRange(apps[0]) != [2]uint64{last + 1, last + 1} {
+		t.Fatalf("proposal to an idle follower sent %+v, want entry %d", apps, last+1)
+	}
+}
+
+// TestLeader_RejectBacksUpButNotBelowMatch: a reject moves nextIndex back
+// and resends at once, but nextIndex never drops below matchIndex+1, even
+// for a stale reject (P7).
+func TestLeader_RejectBacksUpButNotBelowMatch(t *testing.T) {
+	n := newTestNode(t, 1, 3)
+	forceLeader(n, 1)
+	for range 4 {
+		if _, _, err := n.Propose([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	takeMessages(n)
+	mustStep(t, n, Message{Type: MsgAppResp, From: 2, To: 1, Term: 1, Success: true, MatchIndex: 2})
+	takeMessages(n)
+	pr := &n.prs[1]
+	pr.next = 5 // as if optimistic probing had moved it ahead
+	for range 5 {
+		mustStep(t, n, Message{Type: MsgAppResp, From: 2, To: 1, Term: 1, Success: false})
+		apps := appsTo(takeMessages(n), 2)
+		if len(apps) != 1 {
+			t.Fatalf("a reject sent %d appends, want 1", len(apps))
+		}
+		if pr.next < pr.match+1 || apps[0].PrevLogIndex != pr.next-1 {
+			t.Fatalf("next %d match %d, append prev %d", pr.next, pr.match, apps[0].PrevLogIndex)
+		}
+	}
+	if pr.next != 3 || pr.match != 2 {
+		t.Fatalf("progress = %+v, want next 3 (match+1) and match 2", *pr)
+	}
+}
+
+// TestReplication_LogsConvergeInNetwork: proposals made on the leader reach
+// every follower in a 5-node cluster.
+func TestReplication_LogsConvergeInNetwork(t *testing.T) {
+	nw := newNetwork(t, 5)
+	tickUntilCampaign(t, nw.nodes[1])
+	nw.settle()
+	for i := range 20 {
+		if _, _, err := nw.nodes[1].Propose([]byte{byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nw.settle()
+	for _, id := range nw.ids[1:] {
+		if !sameLog(nw.nodes[1], nw.nodes[id]) {
+			t.Fatalf("node %d log %v differs from leader log %v", id, termsOf(nw.nodes[id]), termsOf(nw.nodes[1]))
+		}
+	}
+}
+
+// TestFigure7 builds the follower logs (a)-(f) of the paper's Figure 7 next
+// to the leader of term 8 and checks that each converges to the leader's
+// log: missing entries are filled in, extra and conflicting ones replaced.
+func TestFigure7(t *testing.T) {
+	leaderTerms := []uint64{1, 1, 1, 4, 4, 5, 5, 6, 6, 6}
+	followers := map[ID][]uint64{
+		2: {1, 1, 1, 4, 4, 5, 5, 6, 6},          // (a) missing one entry
+		3: {1, 1, 1, 4},                         // (b) missing many entries
+		4: {1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 6},    // (c) one extra uncommitted entry
+		5: {1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 7, 7}, // (d) two extra entries of term 7
+		6: {1, 1, 1, 4, 4, 4, 4},                // (e) missing and extra entries
+		7: {1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3},    // (f) diverging over terms 2 and 3
+	}
+	nw := newNetworkFrom(t, 7, func(id ID) RestoredState {
+		if id == 1 {
+			// The leader has seen term 7 (follower (d)'s), so it campaigns in 8.
+			return RestoredState{HardState: HardState{Term: 7}, Entries: logOf(leaderTerms...)}
+		}
+		terms := followers[id]
+		return RestoredState{HardState: HardState{Term: terms[len(terms)-1]}, Entries: logOf(terms...)}
+	}, nil)
+	leader := nw.nodes[1]
+	tickUntilCampaign(t, leader)
+	nw.settle()
+	if leader.role != RoleLeader || leader.term != 8 {
+		t.Fatalf("node 1: role %v term %d, want leader of term 8", leader.role, leader.term)
+	}
+	// The paper's leader then appends in its own term; that new entry is what
+	// replaces the extra entries of (c) and (d).
+	if _, _, err := leader.Propose([]byte("8")); err != nil {
+		t.Fatal(err)
+	}
+	nw.settle()
+	for id := ID(2); id <= 7; id++ {
+		name := string(rune('a' + id - 2))
+		if !sameLog(leader, nw.nodes[id]) {
+			t.Errorf("follower (%s): log terms %v, want the leader's %v", name, termsOf(nw.nodes[id]), termsOf(leader))
+		}
+	}
+}

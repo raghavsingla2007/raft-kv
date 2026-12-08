@@ -17,11 +17,30 @@ type network struct {
 
 func newNetwork(t *testing.T, n int) *network {
 	t.Helper()
+	return newNetworkFrom(t, n, nil, nil)
+}
+
+// newNetworkFrom builds a network of n nodes. state, if non-nil, gives each
+// node's restored durable state; mutate, if non-nil, adjusts each config.
+func newNetworkFrom(t *testing.T, n int, state func(ID) RestoredState, mutate func(*Config)) *network {
+	t.Helper()
 	nw := &network{t: t, nodes: make(map[ID]*Node), cut: make(map[[2]ID]bool)}
 	for i := 1; i <= n; i++ {
 		id := ID(i)
+		cfg := testConfig(id, n)
+		if mutate != nil {
+			mutate(&cfg)
+		}
+		var rs RestoredState
+		if state != nil {
+			rs = state(id)
+		}
+		nd, err := NewNode(cfg, rs)
+		if err != nil {
+			t.Fatalf("NewNode(%d): %v", id, err)
+		}
 		nw.ids = append(nw.ids, id)
-		nw.nodes[id] = newTestNode(t, id, n)
+		nw.nodes[id] = nd
 	}
 	return nw
 }

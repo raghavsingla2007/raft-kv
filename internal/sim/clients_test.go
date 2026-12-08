@@ -92,15 +92,22 @@ func TestWaiters_ResultResponse(t *testing.T) {
 	}
 }
 
-// runClients runs a cluster with the given workload until the clients are
-// idle and the replicas converged, after running setup (which may schedule
-// faults). It returns the sim.
+// runClients runs a new cluster with the given workload until the clients
+// are idle and the replicas converged, after running setup (which may
+// schedule faults). It returns the sim.
 func runClients(t *testing.T, seed uint64, p Profile, w Workload, setup func(s *Sim)) *Sim {
 	t.Helper()
 	s, err := New(Config{Seed: seed, Profile: p})
 	if err != nil {
 		t.Fatal(err)
 	}
+	runWorkload(t, s, w, setup)
+	return s
+}
+
+// runWorkload is runClients on an existing sim.
+func runWorkload(t *testing.T, s *Sim, w Workload, setup func(s *Sim)) {
+	t.Helper()
 	if err := s.AddClients(w); err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +136,6 @@ func runClients(t *testing.T, seed uint64, p Profile, w Workload, setup func(s *
 	if err := s.CheckConvergence(); err != nil {
 		t.Fatalf("%s: %v", s.ReproArgs(), err)
 	}
-	return s
 }
 
 // checkHistoryShape checks the §7.4 rules on a recorded history: unknown

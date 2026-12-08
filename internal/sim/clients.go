@@ -54,6 +54,10 @@ type Workload struct {
 	ThinkMin, ThinkMax int64
 	// GetPercent and DeletePercent choose the operation; the rest are Puts.
 	GetPercent, DeletePercent int
+	// ReadOnlyClients of the clients (the first ones) issue only Gets. A
+	// reader keeps reading from whichever server answers it, so a deposed
+	// leader serving reads locally is exposed (pitfall P16).
+	ReadOnlyClients int
 	// AttemptTimeout and OpTimeout configure clientsm (0 = its defaults).
 	AttemptTimeout, OpTimeout int64
 }
@@ -70,6 +74,8 @@ func (w Workload) validate() error {
 		return fmt.Errorf("sim: workload needs 0 <= ThinkMin <= ThinkMax")
 	case w.GetPercent < 0 || w.DeletePercent < 0 || w.GetPercent+w.DeletePercent > 100:
 		return fmt.Errorf("sim: workload percentages must be in [0,100] and sum to at most 100")
+	case w.ReadOnlyClients < 0 || w.ReadOnlyClients > w.Clients:
+		return fmt.Errorf("sim: workload needs 0 <= ReadOnlyClients <= Clients")
 	}
 	return nil
 }
@@ -173,7 +179,7 @@ func (s *Sim) clientStart(c *simClient) {
 	var o clientsm.Op
 	o.Key = fmt.Sprintf("k%d", s.rng.IntN(w.Keys))
 	switch r := s.rng.IntN(100); {
-	case r < w.GetPercent:
+	case c.pos < w.ReadOnlyClients || r < w.GetPercent:
 		o.Kind = clientsm.Get
 	case r < w.GetPercent+w.DeletePercent:
 		o.Kind = clientsm.Delete
@@ -246,6 +252,11 @@ func (s *Sim) UnknownOps() int { return s.unknownOps }
 // waiter keyed by the (index, term) Propose returned.
 func (s *Sim) serveClient(i int, r *clientReq) {
 	nd := s.nodes[i]
+	if s.knobs.serveLocalGets() && r.req.Op.Kind == clientsm.Get && nd.rn.Status().Role == raft.RoleLeader {
+		v, found := nd.sm.Read(r.req.Op.Key)
+		s.replyClient(r.client, r.attempt, clientsm.Response{Status: clientsm.StatusOK, Value: v, Found: found})
+		return
+	}
 	cmd := kv.Command{ClientID: r.req.ClientID, Seq: r.req.Seq, Op: kvOp(r.req.Op.Kind), Key: r.req.Op.Key, Value: r.req.Op.Value}
 	idx, term, err := nd.rn.Propose(cmd.Encode())
 	if err != nil {

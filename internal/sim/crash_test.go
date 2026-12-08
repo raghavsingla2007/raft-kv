@@ -280,22 +280,27 @@ func runCrashRestart(t *testing.T, s *Sim, w *Workload) crashStats {
 }
 
 // TestCrashRestart_Scenarios runs the crash/restart scenario, with simulated
-// clients, over 200 seeds for each of the calm and lossy profiles.
+// clients, over 200 seeds for each of the calm and lossy profiles, and
+// checks every client history with Porcupine.
 func TestCrashRestart_Scenarios(t *testing.T) {
 	for _, profile := range []string{"calm", "lossy"} {
 		t.Run(profile, func(t *testing.T) {
 			t.Parallel()
 			var total crashStats
-			for seed := uint64(1); seed <= 200; seed++ {
-				total.add(runCrashRestart(t, newSim(t, seed, profile), &crashWorkload))
+			var lin linStats
+			for seed := uint64(1); seed <= scenarioSeeds(); seed++ {
+				s := newSim(t, seed, profile)
+				total.add(runCrashRestart(t, s, &crashWorkload))
+				checkLin(t, s, &lin)
 			}
+			t.Logf("%s: linearizability: %v", profile, &lin)
 			t.Logf("%s: %d runs; crashes LoseUnsynced %d (%d between Save and sync), KeepPrefix %d (%d between Save and sync); restarts %d; proposals accepted %d, applied %d, lost after deposition %d (%d replaced by an older-term entry); client ops OK %d, unknown writes %d",
 				profile, total.runs, total.crashes[storage.CrashLoseUnsynced], total.inWindow[storage.CrashLoseUnsynced],
 				total.crashes[storage.CrashKeepPrefix], total.inWindow[storage.CrashKeepPrefix], total.restarts,
 				total.accepted, total.applied, total.lost, total.lostToOlder, total.clientOK, total.clientUnknown)
 			// Coverage: both modes crash inside the Save-to-sync window.
 			for m, n := range total.inWindow {
-				if n < 100 {
+				if n < int(scenarioSeeds())/2 {
 					t.Fatalf("only %d %v crashes landed between Save and sync completion", n, storage.CrashMode(m))
 				}
 			}

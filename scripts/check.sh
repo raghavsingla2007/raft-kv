@@ -9,7 +9,7 @@ STATICCHECK_VERSION="0.8.2"
 
 step() { printf '\n==> %s\n' "$1"; }
 
-step "1/6 gofmt"
+step "1/8 gofmt"
 unformatted="$(gofmt -l .)"
 if [ -n "$unformatted" ]; then
 	echo "unformatted files:"
@@ -18,11 +18,12 @@ if [ -n "$unformatted" ]; then
 fi
 echo "ok"
 
-step "2/6 go vet"
+step "2/8 go vet (default and raftbugs builds)"
 go vet ./...
+go vet -tags raftbugs ./...
 echo "ok"
 
-step "3/6 staticcheck"
+step "3/8 staticcheck (default and raftbugs builds)"
 SC="$(command -v staticcheck || true)"
 if [ -z "$SC" ] && [ -x "$(go env GOPATH)/bin/staticcheck" ]; then
 	SC="$(go env GOPATH)/bin/staticcheck"
@@ -37,15 +38,25 @@ if ! "$SC" -version | grep -q "(${STATICCHECK_VERSION})"; then
 	exit 1
 fi
 "$SC" ./...
+"$SC" -tags raftbugs ./...
 echo "ok"
 
-step "4/6 purity"
+step "4/8 purity"
 go run ./scripts/purity
 
-step "5/6 go test -race"
-go test -race -count=1 ./...
+# The full seed counts are too slow under the race detector (docs/PLAN.md
+# §7.8), so the suite runs twice: with -race and -short (smaller seed
+# subsets of the end-to-end scenarios), then without -race at full counts.
+step "5/8 go test -race -short"
+go test -race -short -count=1 ./...
 
-step "6/6 chaos smoke"
+step "6/8 go test (full seed counts, no -race)"
+go test -count=1 ./...
+
+step "7/8 harness self-test (raftbugs build)"
+go test -tags raftbugs -count=1 -run '^TestHarnessCatches_' ./...
+
+step "8/8 chaos smoke"
 if [ -d cmd/raftkv-sim ]; then
 	go run ./cmd/raftkv-sim -seeds 1-50 -profile smoke
 else

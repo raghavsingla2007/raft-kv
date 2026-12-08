@@ -61,6 +61,7 @@ type simNode struct {
 // Sim is one simulated cluster. It is single-threaded and not safe for
 // concurrent use.
 type Sim struct {
+	seed  uint64
 	prof  Profile
 	rng   *rand.Rand
 	now   int64
@@ -103,6 +104,8 @@ type Sim struct {
 	// the durable log (holding the replaced entry's term), so only a check
 	// by (index, term) catches it. Only tests set it.
 	unsafeReleaseAckOnReplace bool
+	// knobs are the injected bugs of the raftbugs build (none otherwise).
+	knobs knobs
 }
 
 // New builds a cluster of prof.Nodes nodes with IDs 1..n and schedules their
@@ -113,6 +116,7 @@ func New(cfg Config) (*Sim, error) {
 		return nil, err
 	}
 	s := &Sim{
+		seed:    cfg.Seed,
 		prof:    p,
 		rng:     rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9e3779b97f4a7c15)),
 		net:     newNet(p.Nodes, p.Net),
@@ -171,7 +175,7 @@ func (s *Sim) start(i int) error {
 	nd.incarnation++
 	nd.pending = nil
 	nd.out = nil
-	nd.sm = kv.New()
+	nd.sm = s.knobs.newKV()
 	nd.applied = 0
 	nd.waiters = waiters{}
 	s.schedule(&event{at: s.now + uniform(s.rng, 0, nd.tickMicros-1), kind: evTick, node: i, incarnation: nd.incarnation})

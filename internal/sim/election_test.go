@@ -154,10 +154,11 @@ func TestSim_MessagesLeaveOnlyAfterSyncCompletes(t *testing.T) {
 }
 
 // TestDeterminism: the same seed run twice gives the same trace hash, for
-// 20 seeds x 2 profiles (docs/PLAN.md §7.2), in three scenarios: elections
-// under an isolate-leader partition and a heal, and the crash/restart
-// scenario (replication with steady proposals, crashes in both modes,
-// restarts, settle) without and with simulated clients. The trace hash
+// 20 seeds x 2 profiles (docs/PLAN.md §7.2), in four scenarios: elections
+// under an isolate-leader partition and a heal; the crash/restart scenario
+// (replication with steady proposals, crashes in both modes, restarts,
+// settle) without and with simulated clients; and the isolate-leader
+// scenario with simulated clients. The trace hash
 // covers every event (client events included), every node's resulting
 // state and its KV state hash.
 func TestDeterminism(t *testing.T) {
@@ -178,12 +179,17 @@ func TestDeterminism(t *testing.T) {
 		}},
 		{"crash-restart", func(t *testing.T, s *Sim) { runCrashRestart(t, s, nil) }},
 		{"crash-restart-clients", func(t *testing.T, s *Sim) { runCrashRestart(t, s, &crashWorkload) }},
+		{"isolate-leader-clients", func(t *testing.T, s *Sim) { runIsolateLeader(t, s, isolateWorkload) }},
 	}
 	for _, sc := range scenarios {
 		for _, profile := range []string{"calm", "lossy"} {
 			t.Run(sc.name+"/"+profile, func(t *testing.T) {
 				seen := make(map[string]uint64)
-				for seed := uint64(1); seed <= 20; seed++ {
+				seeds := uint64(20)
+				if testing.Short() {
+					seeds = 5 // the -race pass of make check; the full count runs without -race
+				}
+				for seed := uint64(1); seed <= seeds; seed++ {
 					var hashes [2]string
 					for i := range hashes {
 						s := newSim(t, seed, profile)

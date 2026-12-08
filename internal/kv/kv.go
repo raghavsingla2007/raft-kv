@@ -49,6 +49,7 @@ type session struct {
 type StateMachine struct {
 	data     map[string][]byte
 	sessions map[uint64]session
+	knobs    knobs
 
 	// hash caches StateHash until the next state change.
 	hash      uint64
@@ -77,7 +78,7 @@ func (m *StateMachine) Apply(cmd []byte) Result {
 		return Result{Err: err}
 	}
 	s, known := m.sessions[c.ClientID]
-	if known {
+	if known && !m.knobs.dedupDisabled() {
 		switch {
 		case c.Seq < s.lastSeq:
 			return Result{Err: ErrStale}
@@ -86,7 +87,7 @@ func (m *StateMachine) Apply(cmd []byte) Result {
 		}
 	}
 	r := m.execute(c)
-	m.sessions[c.ClientID] = session{lastSeq: c.Seq, last: r.clone()}
+	m.sessions[c.ClientID] = session{lastSeq: max(c.Seq, s.lastSeq), last: r.clone()}
 	m.hashValid = false
 	return r
 }

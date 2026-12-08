@@ -20,13 +20,15 @@ raft-kv is a fault-tolerant, linearizable key-value store in Go built on Raft (O
 `make check` runs `scripts/check.sh`, which fails fast on the first error:
 
 1. `test -z "$(gofmt -l .)"`: no unformatted files.
-2. `go vet ./...`
-3. Linter: `staticcheck ./...` (pinned version in PLAN.md §12).
+2. `go vet ./...`, on the default and the `raftbugs` build (`-tags raftbugs`).
+3. Linter: `staticcheck ./...` (pinned version in PLAN.md §12), on both builds.
 4. Purity checker: `go run ./scripts/purity` (stdlib `go/parser` + `go/ast`, PLAN.md §4.1). `internal/raft` and `internal/client/clientsm` import only the allow-list and contain no `go` statements, `select` statements, channels, `time` or `math/rand`.
-5. `go test -race -count=1 ./...`
-6. Chaos smoke subset: `go run ./cmd/raftkv-sim -seeds 1-50 -profile smoke` (no `-race`, for speed). Any non-PASS result fails.
+5. `go test -race -short -count=1 ./...` (smaller seed subsets of the end-to-end scenarios under the race detector).
+6. `go test -count=1 ./...` without `-race`, at full seed counts (PLAN.md §7.8).
+7. Harness self-test: `go test -tags raftbugs -count=1 -run '^TestHarnessCatches_' ./...` (PLAN.md §7.6).
+8. Chaos smoke subset: `go run ./cmd/raftkv-sim -seeds 1-50 -profile smoke` (no `-race`, for speed). Any non-PASS result fails.
 
-Steps that don't apply yet (for example, before `cmd/raftkv-sim` exists) are skipped by the script with an explicit `SKIP` line, never silently. Report the result per task as: `gofmt ✓ vet ✓ lint ✓ purity ✓ test ✓ (N tests) chaos-smoke ✓ (50/50)`.
+Steps that don't apply yet (for example, before `cmd/raftkv-sim` exists) are skipped by the script with an explicit `SKIP` line, never silently. Report the result per task as: `gofmt ✓ vet ✓ lint ✓ purity ✓ test-race-short ✓ test-full ✓ (N tests) harness ✓ chaos-smoke ✓ (50/50)`.
 
 ## Git rules
 

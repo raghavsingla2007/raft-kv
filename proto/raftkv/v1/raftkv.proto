@@ -1,0 +1,145 @@
+// The raftkv wire contract (docs/PLAN.md §10, §12, decision D2). The Raft
+// core never sees these types: internal/transport converts them to and
+// from raft.Message, and internal/server to and from the client requests.
+// Regenerate with `make proto`; the generated files are committed.
+syntax = "proto3";
+
+package raftkv.v1;
+
+option go_package = "github.com/raghavsingla2007/raft-kv/proto/raftkv/v1;raftkvv1";
+
+// Raft carries Raft messages between peers.
+service Raft {
+  // Stream is one long-lived stream per (sender, receiver) pair: the
+  // sender sends batches of messages in order and never waits for a
+  // reply (Raft replies are messages of their own). The receiver answers
+  // only when the stream ends.
+  rpc Stream(stream MessageBatch) returns (StreamAck);
+}
+
+// KV serves clients.
+service KV {
+  // Do proposes one client operation and answers once it was applied, or
+  // with NOT_LEADER, RETRY or TIMEOUT.
+  rpc Do(KVRequest) returns (KVResponse);
+  // Status reports this node's Raft state.
+  rpc Status(StatusRequest) returns (StatusResponse);
+}
+
+// MessageBatch is a batch of messages from one sender to one receiver.
+message MessageBatch {
+  repeated Message messages = 1;
+}
+
+// StreamAck ends a Stream.
+message StreamAck {}
+
+// MessageType mirrors raft.MessageType.
+enum MessageType {
+  MESSAGE_TYPE_UNSPECIFIED = 0;
+  MESSAGE_TYPE_VOTE = 1;
+  MESSAGE_TYPE_VOTE_RESP = 2;
+  MESSAGE_TYPE_APP = 3;
+  MESSAGE_TYPE_APP_RESP = 4;
+  MESSAGE_TYPE_SNAP = 5;
+  MESSAGE_TYPE_SNAP_RESP = 6;
+}
+
+// EntryType mirrors raft.EntryType.
+enum EntryType {
+  ENTRY_TYPE_NORMAL = 0;
+  ENTRY_TYPE_NOOP = 1;
+}
+
+// Entry mirrors raft.Entry.
+message Entry {
+  uint64 index = 1;
+  uint64 term = 2;
+  EntryType type = 3;
+  bytes data = 4;
+}
+
+// Snapshot mirrors raft.Snapshot.
+message Snapshot {
+  uint64 index = 1;
+  uint64 term = 2;
+  bytes data = 3;
+}
+
+// Message mirrors raft.Message field by field (Fig. 2, docs/PLAN.md §4.4).
+message Message {
+  MessageType type = 1;
+  uint64 from = 2;
+  uint64 to = 3;
+  uint64 term = 4;
+  uint64 last_log_index = 5;
+  uint64 last_log_term = 6;
+  bool vote_granted = 7;
+  uint64 prev_log_index = 8;
+  uint64 prev_log_term = 9;
+  repeated Entry entries = 10;
+  uint64 leader_commit = 11;
+  bool success = 12;
+  uint64 match_index = 13;
+  uint64 conflict_index = 14;
+  uint64 conflict_term = 15;
+  uint64 reject_index = 16;
+  Snapshot snapshot = 17;
+}
+
+// Op is a client operation kind.
+enum Op {
+  OP_UNSPECIFIED = 0;
+  OP_GET = 1;
+  OP_PUT = 2;
+  OP_DELETE = 3;
+}
+
+// KVRequest is one attempt of a client operation, tagged with the client's
+// session (docs/PLAN.md §5.2): every attempt of one operation carries the
+// same (client_id, seq).
+message KVRequest {
+  uint64 client_id = 1;
+  uint64 seq = 2;
+  Op op = 3;
+  string key = 4;
+  bytes value = 5;
+}
+
+// KVStatus is the outcome of one attempt.
+enum KVStatus {
+  KV_STATUS_UNSPECIFIED = 0;
+  // OK: applied exactly once; value and found hold the result.
+  KV_STATUS_OK = 1;
+  // NOT_LEADER: leader_hint names the leader this node knows, or is 0.
+  KV_STATUS_NOT_LEADER = 2;
+  // RETRY: leadership was lost or another entry took the proposal's
+  // index; the outcome is unknown here, retry with the same seq.
+  KV_STATUS_RETRY = 3;
+  // TIMEOUT: the server-side deadline expired; the outcome is unknown,
+  // retry with the same seq.
+  KV_STATUS_TIMEOUT = 4;
+}
+
+// KVResponse answers a KVRequest.
+message KVResponse {
+  KVStatus status = 1;
+  uint64 leader_hint = 2;
+  bytes value = 3;
+  bool found = 4;
+}
+
+// StatusRequest asks for a node's state.
+message StatusRequest {}
+
+// StatusResponse is a node's Raft state.
+message StatusResponse {
+  uint64 id = 1;
+  string role = 2;
+  uint64 term = 3;
+  uint64 leader = 4;
+  uint64 commit = 5;
+  uint64 applied = 6;
+  uint64 last_index = 7;
+  uint64 last_term = 8;
+}

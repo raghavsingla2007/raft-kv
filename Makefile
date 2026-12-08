@@ -5,7 +5,7 @@ SEEDS ?= 1000
 PROFILE ?= chaos
 DATE ?= $(shell date +%Y-%m-%d)
 
-.PHONY: check test lint purity chaos-smoke chaos harness-selftest test-count verify-results
+.PHONY: check test lint purity chaos-smoke chaos harness-selftest test-count verify-results proto proto-check
 
 ## check: run the full check suite (see CLAUDE.md)
 check:
@@ -49,3 +49,11 @@ verify-results:
 	@test -n "$(FILE)" || { echo "usage: make verify-results FILE=bench/results/<file>.json"; exit 2; }
 	$(GO) run ./scripts/verify-results $(FILE)
 
+## proto: regenerate proto/raftkv/v1/*.pb.go with the generators pinned in
+## proto/VERSION (needs protoc; the generated files are committed, D2)
+proto:
+	./scripts/proto.sh
+
+## proto-check: the generated headers match proto/VERSION (run by CI)
+proto-check:
+	./scripts/check-proto.sh

@@ -1,0 +1,18 @@
+# Build output
+/bin/
+*.exe
+*.test
+*.out
+
+# Coverage and profiles
+coverage.*
+*.prof
+
+# Chaos and simulator artifacts (failing seeds, traces, Porcupine HTML)
+/chaos-failures/
+*.trace
+
+# Editors and OS files
+.DS_Store
+.idea/
+.vscode/

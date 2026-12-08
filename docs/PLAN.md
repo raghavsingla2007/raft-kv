@@ -178,7 +178,8 @@ raft-kv/
 │   ├── docker-compose.yml   # 5-node real cluster
 │   └── kill-leader.sh       # compose failover demo
 ├── scripts/                 # check.sh, bench.sh, failover.sh, chaos.sh
-│   └── purity/              # purity checker (go/parser + go/ast), run via `go run ./scripts/purity`
+│   ├── purity/              # purity checker (go/parser + go/ast), run via `go run ./scripts/purity`
+│   └── testcount/           # counts top-level tests and subtests from `go test -json` (`make test-count`)
 ├── testdata/seeds/          # regression seeds (one file per fixed bug)
 ├── docs/
 │   ├── PLAN.md
@@ -696,7 +697,7 @@ Protoc is **not** needed in CI: generated `*.pb.go` files are committed (decisio
 | `google.golang.org/grpc` (Apache-2.0) | Go module | transport, see comparison below | `net/rpc` (stdlib) |
 | `google.golang.org/protobuf` (BSD-3) | Go module | message encoding for gRPC | gRPC with a custom codec (hacky, hard to defend) |
 | `protoc` (`brew install protobuf`, installed by Raghav before chunk 5) + `protoc-gen-go`, `protoc-gen-go-grpc` (`go install …@pinned`) | dev tools, local only | codegen | `buf` (another tool to learn); hand-written descriptors (no) |
-| `honnef.co/go/tools/cmd/staticcheck` (MIT) — pinned version: *recorded when added* | dev tool | high-signal linter, fast, few false positives | `golangci-lint`: aggregates many linters, heavier config, more noise; overkill here |
+| `honnef.co/go/tools/cmd/staticcheck` (MIT), **pinned `v0.8.2` (staticcheck 2026.2.2), added in task 1.1**; verified on Go 1.27.4 | dev tool | high-signal linter, fast, few false positives | `golangci-lint`: aggregates many linters, heavier config, more noise; overkill here |
 | `tectonic` (brew; decision D7) | dev tool, installed by Raghav | compile `interview-guide.tex` | Overleaf (manual upload, compile limits); MacTeX (≈5 GB) |
 | Docker images `golang:<pinned>` and `gcr.io/distroless/static` (or `alpine`) | base images | Dockerfile | building on Render's native Go runtime (less control over the Go version) |
 
@@ -735,7 +736,7 @@ Every task lists its commit message, acceptance criteria and checks. "check" = `
 
 ### Chunk 1: Planning fixes, scaffolding, simulator skeleton, leader election (≈7 h)
 - **1.0** `docs: refine plan after review`. Decisions D1–D9 recorded; simulated disk latency (§4.2, §4.6, §7.2, §7.3, P20); invariants on externally visible state (§7.5); stale sessions (§5.2, P21); pure client state machine (§5.5, §7.2); no pipelining in the core path (§4.5); real-server timing (§4.5, §8); Go-based purity checker (§4.1); determinism scope (§7.2); Porcupine unknown ops (§7.4); playground memory (§9.1, §16); this re-chunked roadmap; CLAUDE.md summary format. Accept: PLAN.md and CLAUDE.md consistent; no AI-authorship text. Checks: files present.
-- **1.1** `build: initialize go module, Makefile and check script`. go.mod (`go 1.27`), LICENSE (MIT), `.gitignore`, `Makefile` (`check`, `test`, `chaos-smoke`, `chaos`, `lint`, `purity`), `scripts/check.sh` (explicit `SKIP` lines for steps that don't apply yet), purity checker `scripts/purity` with its own tests (§4.1). Accept: `make check` green on the empty module. Checks: check.
+- **1.1** `build: initialize go module, Makefile and check script`. go.mod (`go 1.27`), LICENSE (MIT), `.gitignore`, `Makefile` (`check`, `test`, `chaos-smoke`, `chaos`, `lint`, `purity`, `test-count`), `scripts/check.sh` (explicit `SKIP` lines for steps that don't apply yet; checks the pinned staticcheck version), purity checker `scripts/purity` with its own tests (§4.1), `scripts/testcount`. Accept: `make check` green on the empty module. Checks: check.
 - **1.2** `ci: add workflow running the check suite`. Accept: `ci.yml` valid; same steps as `make check`; only official `actions/*`; staticcheck installed with `go install` at the §12 pin. Checks: check (+ green on GitHub after push).
 - **1.3** `feat(raft): add core types, Node skeleton and Ready/Advance contract`. Accept: `Tick/Step/Propose/Ready/Advance/Status` compile; one Ready outstanding at a time (§4.2); purity checker passes. Checks: check.
 - **1.4** `feat(storage): add Storage interface and MemStorage with crash model`. Accept: pending/durable layers with sync completion as a separate call (§4.6); unit tests for both crash modes, including "crash between Save and sync completion loses the pending writes". Checks: check.

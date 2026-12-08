@@ -702,7 +702,7 @@ Protoc is **not** needed in CI: generated `*.pb.go` files are committed (decisio
 
 | Dependency | Kind | Reason | Alternative considered |
 |---|---|---|---|
-| `github.com/anishathalye/porcupine` (MIT) | Go module, test + playground | proven linearizability checker with partitioning, timeouts and HTML visualization | writing our own WGL checker: days of work and itself a source of bugs |
+| `github.com/anishathalye/porcupine` (MIT), **pinned `v1.3.1`, added in task 3.4** (no transitive dependencies) | Go module, test + playground | proven linearizability checker with partitioning, timeouts and HTML visualization | writing our own WGL checker: days of work and itself a source of bugs |
 | `google.golang.org/grpc` (Apache-2.0) | Go module | transport, see comparison below | `net/rpc` (stdlib) |
 | `google.golang.org/protobuf` (BSD-3) | Go module | message encoding for gRPC | gRPC with a custom codec (hacky, hard to defend) |
 | `protoc` (`brew install protobuf`, installed by Raghav before chunk 5) + `protoc-gen-go`, `protoc-gen-go-grpc` (`go install …@pinned`) | dev tools, local only | codegen | `buf` (another tool to learn); hand-written descriptors (no) |

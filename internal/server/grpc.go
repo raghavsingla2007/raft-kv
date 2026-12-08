@@ -1,0 +1,71 @@
+package server
+
+import (
+	"context"
+	"errors"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/raghavsingla2007/raft-kv/internal/kv"
+	pb "github.com/raghavsingla2007/raft-kv/proto/raftkv/v1"
+)
+
+// KVService is the KV gRPC service of one node.
+type KVService struct {
+	pb.UnimplementedKVServer
+	s *Server
+}
+
+// NewKVService returns the KV service of s.
+func NewKVService(s *Server) *KVService { return &KVService{s: s} }
+
+// Register registers the service on g.
+func (k *KVService) Register(g *grpc.Server) { pb.RegisterKVServer(g, k) }
+
+// Do implements pb.KVServer.
+func (k *KVService) Do(ctx context.Context, req *pb.KVRequest) (*pb.KVResponse, error) {
+	var op kv.Op
+	switch req.GetOp() {
+	case pb.Op_OP_GET:
+		op = kv.OpGet
+	case pb.Op_OP_PUT:
+		op = kv.OpPut
+	case pb.Op_OP_DELETE:
+		op = kv.OpDelete
+	default:
+		return nil, status.Errorf(codes.InvalidArgument, "unknown op %v", req.GetOp())
+	}
+	r, err := k.s.Do(ctx, kv.Command{ClientID: req.GetClientId(), Seq: req.GetSeq(), Op: op, Key: req.GetKey(), Value: req.GetValue()})
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	out := &pb.KVResponse{LeaderHint: r.LeaderHint, Value: r.Value, Found: r.Found}
+	switch r.Status {
+	case StatusOK:
+		out.Status = pb.KVStatus_KV_STATUS_OK
+	case StatusNotLeader:
+		out.Status = pb.KVStatus_KV_STATUS_NOT_LEADER
+	case StatusRetry:
+		out.Status = pb.KVStatus_KV_STATUS_RETRY
+	case StatusTimeout:
+		out.Status = pb.KVStatus_KV_STATUS_TIMEOUT
+	}
+	return out, nil
+}
+
+// Status implements pb.KVServer.
+func (k *KVService) Status(ctx context.Context, _ *pb.StatusRequest) (*pb.StatusResponse, error) {
+	st, err := k.s.Status(ctx)
+	if errors.Is(err, ErrStopped) {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
+	if err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	return &pb.StatusResponse{
+		Id: uint64(st.ID), Role: st.Role.String(), Term: st.Term, Leader: uint64(st.Lead),
+		Commit: st.Commit, Applied: st.AppliedIndex, LastIndex: st.LastIndex, LastTerm: st.LastTerm,
+	}, nil
+}

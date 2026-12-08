@@ -1,0 +1,345 @@
+// Package server is the real-time driver of a Raft node (docs/PLAN.md
+// §4.2, §5.4): one goroutine owns the raft.Node, its storage and its KV
+// state machine; a time.Ticker drives Tick; peer messages and client
+// proposals arrive over channels; and every Ready is carried out in the
+// order persist (blocking fsync, skipped when there is nothing to persist)
+// → send → apply → Advance.
+package server
+
+import (
+	"context"
+	crand "crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"time"
+
+	"github.com/raghavsingla2007/raft-kv/internal/kv"
+	"github.com/raghavsingla2007/raft-kv/internal/raft"
+	"github.com/raghavsingla2007/raft-kv/internal/storage"
+)
+
+// Defaults for Config fields left at zero (docs/PLAN.md §4.5, §5.4, D9).
+const (
+	DefaultTickInterval   = 10 * time.Millisecond
+	DefaultElectionTicks  = 15
+	DefaultHeartbeatTicks = 1
+	DefaultRequestTimeout = 2 * time.Second
+	// inboxSize bounds the queue of received peer messages; a full inbox
+	// makes the transport's receiving goroutine wait.
+	inboxSize = 4096
+	// maxBatch bounds how many queued messages and proposals the loop
+	// takes before it handles the Ready, so one Ready (one fsync) covers
+	// many of them (group commit).
+	maxBatch = 256
+)
+
+// Config configures a Server.
+type Config struct {
+	ID    raft.ID
+	Peers []raft.ID
+	// TickInterval is the wall time of one Raft tick.
+	TickInterval time.Duration
+	// ElectionTicks and HeartbeatTicks are the Raft timeouts in ticks.
+	ElectionTicks, HeartbeatTicks int
+	// MaxEntriesPerMsg bounds entries per append (0: the raft default).
+	MaxEntriesPerMsg int
+	// Storage is the node's durable storage; its Save must return only
+	// once the data is durable (the WAL with fsync on).
+	Storage storage.Storage
+	// Send hands a Ready's messages to the transport. It must not block.
+	Send func([]raft.Message)
+	// RequestTimeout is the server-side deadline of a client request.
+	RequestTimeout time.Duration
+	// Logf, if non-nil, receives diagnostics.
+	Logf func(format string, args ...any)
+}
+
+// NodeStatus is a node's state for the Status RPC.
+type NodeStatus struct {
+	raft.Status
+	// AppliedIndex is the last index applied to the KV state machine.
+	AppliedIndex uint64
+}
+
+// ErrStopped is returned for requests made after the node stopped.
+var ErrStopped = errors.New("server: node stopped")
+
+type proposal struct {
+	cmd   []byte
+	reply chan Response
+}
+
+// Server drives one Raft node. Create it with New, run it with Run, and
+// talk to it from any goroutine with Step, Do and Status.
+type Server struct {
+	cfg     Config
+	rn      *raft.Node
+	sm      *kv.StateMachine
+	applied uint64
+	waiters waiters
+
+	recvc   chan raft.Message
+	propc   chan proposal
+	statusc chan chan NodeStatus
+	done    chan struct{}
+	err     error // why Run returned; read after done is closed
+}
+
+// New loads the node's durable state from cfg.Storage and creates the
+// Raft node. Nothing runs until Run.
+func New(cfg Config) (*Server, error) {
+	if cfg.Storage == nil || cfg.Send == nil {
+		return nil, errors.New("server: Storage and Send are required")
+	}
+	if cfg.TickInterval <= 0 {
+		cfg.TickInterval = DefaultTickInterval
+	}
+	if cfg.ElectionTicks == 0 {
+		cfg.ElectionTicks = DefaultElectionTicks
+	}
+	if cfg.HeartbeatTicks == 0 {
+		cfg.HeartbeatTicks = DefaultHeartbeatTicks
+	}
+	if cfg.RequestTimeout <= 0 {
+		cfg.RequestTimeout = DefaultRequestTimeout
+	}
+	rs, err := cfg.Storage.Load()
+	if err != nil {
+		return nil, fmt.Errorf("server: load: %w", err)
+	}
+	var seed [16]byte
+	if _, err := crand.Read(seed[:]); err != nil {
+		return nil, err
+	}
+	rn, err := raft.NewNode(raft.Config{
+		ID: cfg.ID, Peers: cfg.Peers,
+		ElectionTicks: cfg.ElectionTicks, HeartbeatTicks: cfg.HeartbeatTicks,
+		MaxEntriesPerMsg: cfg.MaxEntriesPerMsg,
+		Rand:             rand.New(rand.NewPCG(binary.LittleEndian.Uint64(seed[:8]), binary.LittleEndian.Uint64(seed[8:]))),
+	}, rs)
+	if err != nil {
+		return nil, err
+	}
+	return &Server{
+		cfg: cfg, rn: rn, sm: kv.New(),
+		recvc:   make(chan raft.Message, inboxSize),
+		propc:   make(chan proposal, maxBatch),
+		statusc: make(chan chan NodeStatus),
+		done:    make(chan struct{}),
+	}, nil
+}
+
+// Done is closed when Run has returned.
+func (s *Server) Done() <-chan struct{} { return s.done }
+
+// Err returns why Run returned (nil if ctx ended it), once Done is closed.
+func (s *Server) Err() error {
+	select {
+	case <-s.done:
+		return s.err
+	default:
+		return nil
+	}
+}
+
+// Run drives the node until ctx is done or the storage fails. A storage
+// error is fatal (the WAL never retries a failed write or fsync): Run
+// returns it, every waiting request gets StatusRetry, and the process
+// must stop and recover from disk. Run must be called once.
+func (s *Server) Run(ctx context.Context) error {
+	defer close(s.done)
+	ticker := time.NewTicker(s.cfg.TickInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			s.stop(nil)
+			return nil
+		case <-ticker.C:
+			s.rn.Tick()
+		case m := <-s.recvc:
+			s.step(m)
+		case p := <-s.propc:
+			s.propose(p)
+		case reply := <-s.statusc:
+			reply <- NodeStatus{Status: s.rn.Status(), AppliedIndex: s.applied}
+			continue
+		}
+		s.drain()
+		if err := s.handleReady(); err != nil {
+			s.stop(err)
+			return err
+		}
+		s.checkLeadership()
+	}
+}
+
+// drain takes up to maxBatch more queued messages and proposals without
+// waiting, so that one Ready covers them.
+func (s *Server) drain() {
+	for range maxBatch {
+		select {
+		case m := <-s.recvc:
+			s.step(m)
+		case p := <-s.propc:
+			s.propose(p)
+		default:
+			return
+		}
+	}
+}
+
+func (s *Server) step(m raft.Message) {
+	if err := s.rn.Step(m); err != nil {
+		s.logf("server: node %d: dropping message: %v", s.cfg.ID, err)
+	}
+}
+
+// propose proposes a client command and registers its waiter, keyed by
+// the (index, term) Propose returned (P15).
+func (s *Server) propose(p proposal) {
+	s.checkLeadership() // waiters of an earlier term never mix with new ones
+	idx, term, err := s.rn.Propose(p.cmd)
+	if err != nil {
+		var nl *raft.NotLeaderError
+		if errors.As(err, &nl) {
+			p.reply <- Response{Status: StatusNotLeader, LeaderHint: uint64(nl.LeaderHint)}
+			return
+		}
+		p.reply <- Response{Status: StatusRetry}
+		return
+	}
+	s.waiters.add(waiter{index: idx, term: term, reply: p.reply})
+}
+
+// handleReady carries out every pending Ready in the driver-contract order
+// (docs/PLAN.md §4.2): persist durably (only if there is something to
+// persist), then send, then apply, then Advance.
+func (s *Server) handleReady() error {
+	for s.rn.HasReady() {
+		rd := s.rn.Ready()
+		if rd.MustPersist() {
+			if err := s.cfg.Storage.Save(rd.HardState, rd.TruncateFrom, rd.Entries, rd.Snapshot); err != nil {
+				return fmt.Errorf("server: node %d: storage failed, stopping: %w", s.cfg.ID, err)
+			}
+		}
+		if len(rd.Messages) > 0 {
+			s.cfg.Send(rd.Messages)
+		}
+		for _, e := range rd.CommittedEntries {
+			var res kv.Result
+			normal := e.Type == raft.EntryNormal
+			if normal {
+				res = s.sm.Apply(e.Data)
+			}
+			if s.waiters.len() > 0 {
+				s.waiters.onApply(e.Index, e.Term, res, normal)
+			}
+			s.applied = e.Index
+		}
+		s.rn.Advance(rd)
+	}
+	return nil
+}
+
+// checkLeadership fails every waiter once the node is no longer the
+// leader of the term they were proposed in (docs/PLAN.md §5.4).
+func (s *Server) checkLeadership() {
+	if s.waiters.len() == 0 {
+		return
+	}
+	if st := s.rn.Status(); st.Role != raft.RoleLeader || st.Term != s.waiters.term {
+		s.waiters.failAll()
+	}
+}
+
+// stop ends the loop: every waiter and queued proposal gets StatusRetry.
+func (s *Server) stop(err error) {
+	s.err = err
+	if err != nil {
+		s.logf("%v", err)
+	}
+	s.waiters.failAll()
+	for {
+		select {
+		case p := <-s.propc:
+			p.reply <- Response{Status: StatusRetry}
+		default:
+			return
+		}
+	}
+}
+
+// Step queues a message received from a peer. It waits while the inbox is
+// full, until ctx is done or the node stops.
+func (s *Server) Step(ctx context.Context, m raft.Message) error {
+	select {
+	case s.recvc <- m:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.done:
+		return ErrStopped
+	}
+}
+
+// Do proposes one client command and waits until it is applied, the node
+// learns that it will not be (StatusRetry), it is not the leader
+// (StatusNotLeader), or the server-side deadline or ctx expires
+// (StatusTimeout: the outcome is unknown). Gets go through the log like
+// writes (docs/PLAN.md §5.3). An invalid command is an error.
+func (s *Server) Do(ctx context.Context, c kv.Command) (Response, error) {
+	if err := c.Validate(); err != nil {
+		return Response{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
+	defer cancel()
+	p := proposal{cmd: c.Encode(), reply: make(chan Response, 1)}
+	select {
+	case s.propc <- p:
+	case <-ctx.Done():
+		return Response{Status: StatusTimeout}, nil
+	case <-s.done:
+		return Response{Status: StatusRetry}, nil
+	}
+	select {
+	case r := <-p.reply:
+		return r, nil
+	case <-ctx.Done():
+		return Response{Status: StatusTimeout}, nil
+	case <-s.done:
+		// stop answers every waiter; take that answer if it is there.
+		select {
+		case r := <-p.reply:
+			return r, nil
+		default:
+			return Response{Status: StatusRetry}, nil
+		}
+	}
+}
+
+// Status returns the node's state.
+func (s *Server) Status(ctx context.Context) (NodeStatus, error) {
+	reply := make(chan NodeStatus, 1)
+	select {
+	case s.statusc <- reply:
+	case <-ctx.Done():
+		return NodeStatus{}, ctx.Err()
+	case <-s.done:
+		return NodeStatus{}, ErrStopped
+	}
+	select {
+	case st := <-reply:
+		return st, nil
+	case <-ctx.Done():
+		return NodeStatus{}, ctx.Err()
+	}
+}
+
+func (s *Server) logf(format string, args ...any) {
+	if s.cfg.Logf != nil {
+		s.cfg.Logf(format, args...)
+	}
+}

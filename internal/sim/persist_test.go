@@ -93,7 +93,8 @@ func TestPersist_CheckDurableBeforeSend(t *testing.T) {
 			}
 			c := newPersistChecker()
 			c.cands[voteKey{2, 3}] = logPos{4, 2}
-			err := c.check(st, tt.m, tt.matchTerm)
+			// A grant was granted with the voter's log at (4, t2).
+			err := c.check(st, outMsg{m: tt.m, matchTerm: tt.matchTerm, grant: logPos{4, 2}, hasGrant: true})
 			if !tt.wantErr {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
@@ -108,24 +109,29 @@ func TestPersist_CheckDurableBeforeSend(t *testing.T) {
 	}
 }
 
-// TestPersist_GrantChecksCandidateAgainstDurableLog: a grant needs the
-// candidate's announced last position to be at least as up-to-date as the
-// voter's durable log (§5.4.1). Entries of the vote's own term are left
-// out: only that term's leader can have sent them, after the grant.
-func TestPersist_GrantChecksCandidateAgainstDurableLog(t *testing.T) {
+// TestPersist_GrantChecksCandidateAgainstVoterLogAtGrant: a grant needs
+// the candidate's announced last position to be at least as up-to-date as
+// the voter's log when it granted (§5.4.1). The voter's durable log when the
+// reply leaves may be longer: the leader of the vote's term may have
+// appended entries of any term in between, in the same Ready (regression
+// seed vote-grant-vs-later-appends).
+func TestPersist_GrantChecksCandidateAgainstVoterLogAtGrant(t *testing.T) {
 	tests := []struct {
-		name    string
-		durable []uint64 // terms of the voter's durable entries
-		cand    logPos   // candidate's announced last log
-		known   bool     // the candidate's MsgVote was seen
-		wantErr bool
+		name     string
+		durable  []uint64 // terms of the voter's durable entries when the reply leaves
+		grant    logPos   // the voter's last log position when it granted
+		hasGrant bool
+		cand     logPos // candidate's announced last log
+		known    bool   // the candidate's MsgVote was seen
+		wantErr  bool
 	}{
-		{"candidate as up-to-date", []uint64{1, 2}, logPos{2, 2}, true, false},
-		{"candidate with a later last term", []uint64{1, 1, 1}, logPos{2, 2}, true, false},
-		{"candidate with a shorter log of the same last term", []uint64{1, 2, 2}, logPos{2, 2}, true, true},
-		{"candidate with an earlier last term", []uint64{1, 2}, logPos{5, 1}, true, true},
-		{"entries of the vote's term are left out", []uint64{1, 2, 3, 3}, logPos{2, 2}, true, false},
-		{"grant without a vote request", []uint64{1}, logPos{}, false, true},
+		{"candidate as up-to-date", []uint64{1, 2}, logPos{2, 2}, true, logPos{2, 2}, true, false},
+		{"candidate with a later last term", []uint64{1, 1, 1}, logPos{3, 1}, true, logPos{2, 2}, true, false},
+		{"candidate with a shorter log of the same last term", []uint64{1, 2, 2}, logPos{3, 2}, true, logPos{2, 2}, true, true},
+		{"candidate with an earlier last term", []uint64{1, 2}, logPos{2, 2}, true, logPos{5, 1}, true, true},
+		{"entries appended after the grant are left out", []uint64{1, 1, 1, 1, 1}, logPos{1, 1}, true, logPos{3, 1}, true, false},
+		{"grant without a vote request", []uint64{1}, logPos{1, 1}, true, logPos{}, false, true},
+		{"grant the driver never saw", []uint64{1}, logPos{}, false, logPos{2, 2}, true, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -144,7 +150,8 @@ func TestPersist_GrantChecksCandidateAgainstDurableLog(t *testing.T) {
 			if tt.known {
 				c.cands[voteKey{2, 3}] = tt.cand
 			}
-			err := c.check(st, raft.Message{Type: raft.MsgVoteResp, From: 1, To: 2, Term: 3, VoteGranted: true}, 0)
+			m := raft.Message{Type: raft.MsgVoteResp, From: 1, To: 2, Term: 3, VoteGranted: true}
+			err := c.check(st, outMsg{m: m, grant: tt.grant, hasGrant: tt.hasGrant})
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("check = %v, want error %v", err, tt.wantErr)
 			}
@@ -167,7 +174,7 @@ func TestPersist_VoteRequestAfterCandidacyEnded(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := raft.Message{Type: raft.MsgVote, From: 1, To: 2, Term: 3, LastLogIndex: 2, LastLogTerm: 1}
-	if err := newPersistChecker().check(st, m, 0); err != nil {
+	if err := newPersistChecker().check(st, outMsg{m: m}); err != nil {
 		t.Fatalf("check = %v, want nil", err)
 	}
 }

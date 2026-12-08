@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/raghavsingla2007/raft-kv/internal/raft"
+	"github.com/raghavsingla2007/raft-kv/internal/storage"
 )
 
 // TestRegression_StaleRejectResetsNextIndex replays
@@ -35,4 +36,49 @@ func TestRegression_StaleRejectResetsNextIndex(t *testing.T) {
 		t.Fatalf("%s\n%s", ReproLine(r, "test", "go"), r.Error)
 	}
 	t.Logf("seed %d profile %s: %d stale-term rejects reached a leader of their term; %s", f.seed, f.profile, staleRejects, r.Summary())
+}
+
+// TestRegression_VoteGrantVersusLaterAppends replays
+// testdata/seeds/vote-grant-vs-later-appends.txt: a voter grants a vote,
+// and before the reply leaves, the leader of the vote's term appends
+// older-term entries to it in the same Ready. The PersistenceOrdering check
+// used to compare the candidate with the voter's durable log at send time
+// and reported a violation; the run must pass, and it must still contain
+// such a grant, or the seed no longer tests the fix.
+func TestRegression_VoteGrantVersusLaterAppends(t *testing.T) {
+	f := loadSeed(t, "vote-grant-vs-later-appends")
+	if f.kind != seedKindOracle {
+		t.Fatalf("kind = %s, want %s: the bug was in the check", f.kind, seedKindOracle)
+	}
+	cases := 0
+	r := runChaos(t, RunOptions{Seed: f.seed, Profile: mustChaosProfile(t, f.profile), setup: func(s *Sim) {
+		s.onSend = func(_ int64, m raft.Message) {
+			if m.Type != raft.MsgVoteResp || !m.VoteGranted {
+				return
+			}
+			cand, ok := s.persist.cands[voteKey{m.To, m.Term}]
+			st := s.nodes[s.pos(m.From)].st
+			if ok && st.DurableHardState().Term == m.Term && !upToDate(cand, lastDurableBefore(st, m.Term)) {
+				cases++ // the old check would have reported this grant
+			}
+		}
+	}})
+	if cases == 0 {
+		t.Fatalf("seed stale: re-pin: seed %d profile %s no longer sends a grant whose voter's durable log is ahead of the candidate (run: %s)", f.seed, f.profile, r.Summary())
+	}
+	if !r.Pass() {
+		t.Fatalf("%s\n%s", ReproLine(r, "test", "go"), r.Error)
+	}
+	t.Logf("seed %d profile %s: %d grants the old check would have reported; %s", f.seed, f.profile, cases, r.Summary())
+}
+
+// lastDurableBefore returns the last durable position whose term is below
+// term (the old grant check's view of the voter's log).
+func lastDurableBefore(st *storage.MemStorage, term uint64) logPos {
+	for i := st.DurableLastIndex(); i > 0; i-- {
+		if t, _ := st.DurableTerm(i); t < term {
+			return logPos{i, t}
+		}
+	}
+	return logPos{}
 }

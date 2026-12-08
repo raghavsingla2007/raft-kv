@@ -1,0 +1,16 @@
+# Chaos sweep (cmd/raftkv-sim -seeds 1001-10000 -profile dup-heavy, task
+# 4.5): seeds 2665 and 7752 ended in SAFETY_VIOLATION(PersistenceOrdering)
+# for a granted MsgVoteResp. In seed 2665, node 3 restarted with its log
+# ending at 405 and learned of node 4, leader of term 25, without voting in
+# term 25. Node 1's MsgVote of term 25 (last log 415, t23) arrived: node 3
+# granted correctly (Raft allows it; node 1 cannot win a term that already
+# has a leader). Before that Ready was taken, node 4's MsgApp appended
+# entries 406-420 (of term 23) to node 3, and the grant left in the same
+# Ready. The check compared the candidate with node 3's durable log at send
+# time, which held those later entries; it only left out entries of the
+# vote's own term. The system was right, the check was wrong: kind=oracle.
+# The check now compares with the voter's log when it granted. Replayed by
+# TestRegression_VoteGrantVersusLaterAppends.
+seed=2665
+profile=dup-heavy
+kind=oracle

@@ -538,6 +538,13 @@ func (s *Sim) process(e *event) {
 			s.fail(err)
 			return
 		}
+		if e.msg.Type == raft.MsgVote {
+			// Record the voter's log at the moment it grants, for the
+			// check of its reply (persist.go).
+			if st := nd.rn.Status(); st.Term == e.msg.Term && st.Vote == e.msg.From {
+				s.persist.recordGrant(grantKey{nd.id, nd.incarnation, st.Term}, logPos{st.LastIndex, st.LastTerm})
+			}
+		}
 		s.record(e, e.node, &e.msg)
 		s.check(e.node)
 		s.pump(e.node)
@@ -583,6 +590,11 @@ func (s *Sim) pump(i int) {
 	rd := nd.rn.Ready()
 	nd.pending = &rd
 	nd.out = outMessages(nd.rn, rd)
+	for k := range nd.out {
+		if m := nd.out[k].m; m.Type == raft.MsgVoteResp && m.VoteGranted {
+			nd.out[k].grant, nd.out[k].hasGrant = s.persist.grants[grantKey{nd.id, nd.incarnation, m.Term}]
+		}
+	}
 	var lat int64
 	if rd.MustPersist() {
 		if err := nd.st.Save(rd.HardState, rd.TruncateFrom, rd.Entries, rd.Snapshot); err != nil {
@@ -681,7 +693,7 @@ func (s *Sim) send(o outMsg) {
 	}
 	// The driver contract (docs/PLAN.md §4.2, P20): nothing leaves before
 	// the persistence it depends on has completed.
-	if err := s.persist.check(s.nodes[from].st, m, o.matchTerm); err != nil {
+	if err := s.persist.check(s.nodes[from].st, o); err != nil {
 		var v *invariants.Violation
 		if errors.As(err, &v) {
 			v.Time = s.now

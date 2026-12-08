@@ -69,6 +69,11 @@ type Sim struct {
 	err    error
 	tbuf   []byte
 	seedLn string
+
+	// unsafeReleaseAtSave sends a Ready's messages at Save instead of at
+	// its sync completion, breaking the driver contract on purpose. Only
+	// tests set it, to show that the contract check catches the bug (P20).
+	unsafeReleaseAtSave bool
 }
 
 // New builds a cluster of prof.Nodes nodes with IDs 1..n and schedules their
@@ -363,6 +368,12 @@ func (s *Sim) pump(i int) {
 			return
 		}
 		lat = s.prof.Disk.draw(s.rng)
+		if s.unsafeReleaseAtSave {
+			for _, m := range rd.Messages {
+				s.send(m)
+			}
+			nd.pending.Messages = nil
+		}
 	}
 	s.schedule(&event{at: s.now + lat, kind: evSyncComplete, node: i, incarnation: nd.incarnation})
 }
@@ -409,6 +420,15 @@ func (s *Sim) send(m raft.Message) {
 	if from < 0 || from >= len(s.nodes) || to < 0 || to >= len(s.nodes) {
 		s.fail(fmt.Errorf("message %v from %d to unknown node %d", m.Type, m.From, m.To))
 		return
+	}
+	// The driver contract (docs/PLAN.md §4.2, P20): nothing leaves before
+	// the persistence it depends on has completed.
+	if err := checkDurableBeforeSend(s.nodes[from].st, m); err != nil {
+		var v *invariants.Violation
+		if errors.As(err, &v) {
+			v.Time = s.now
+		}
+		s.fail(err)
 	}
 	if err := s.inv.OnSend(s.now, m); err != nil {
 		s.fail(err)

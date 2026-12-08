@@ -2,6 +2,7 @@ package raft
 
 import (
 	"math/rand/v2"
+	"slices"
 	"testing"
 )
 
@@ -19,6 +20,12 @@ type network struct {
 	filter func(Message) (m Message, ok bool)
 	// applied records each node's CommittedEntries, in order.
 	applied map[ID][]Entry
+	// durable models each node's stable storage; every Ready is persisted
+	// into it before its messages are checked and delivered.
+	durable map[ID]*durableState
+	cfgs    map[ID]Config
+	// checked counts messages checked against durable state.
+	checked int
 }
 
 func newNetwork(t *testing.T, n int) *network {
@@ -30,7 +37,8 @@ func newNetwork(t *testing.T, n int) *network {
 // node's restored durable state; mutate, if non-nil, adjusts each config.
 func newNetworkFrom(t *testing.T, n int, state func(ID) RestoredState, mutate func(*Config)) *network {
 	t.Helper()
-	nw := &network{t: t, nodes: make(map[ID]*Node), cut: make(map[[2]ID]bool), applied: make(map[ID][]Entry)}
+	nw := &network{t: t, nodes: make(map[ID]*Node), cut: make(map[[2]ID]bool), applied: make(map[ID][]Entry),
+		durable: make(map[ID]*durableState), cfgs: make(map[ID]Config)}
 	for i := 1; i <= n; i++ {
 		id := ID(i)
 		cfg := testConfig(id, n)
@@ -47,8 +55,22 @@ func newNetworkFrom(t *testing.T, n int, state func(ID) RestoredState, mutate fu
 		}
 		nw.ids = append(nw.ids, id)
 		nw.nodes[id] = nd
+		nw.cfgs[id] = cfg
+		nw.durable[id] = &durableState{hs: rs.HardState, ents: slices.Clone(rs.Entries)}
 	}
 	return nw
+}
+
+// restart replaces node id with a new Node built from its durable state,
+// as after a crash: volatile state and any unpersisted Ready are lost.
+func (nw *network) restart(id ID) {
+	nw.t.Helper()
+	d := nw.durable[id]
+	nd, err := NewNode(nw.cfgs[id], RestoredState{HardState: d.hs, Entries: slices.Clone(d.ents)})
+	if err != nil {
+		nw.t.Fatalf("restart %d: %v", id, err)
+	}
+	nw.nodes[id] = nd
 }
 
 // heal restores every link and removes the filter.
@@ -76,6 +98,13 @@ func (nw *network) settle() {
 			n := nw.nodes[id]
 			for n.HasReady() {
 				rd := n.Ready()
+				nw.durable[id].persist(rd)
+				for _, m := range rd.Messages {
+					if err := nw.durable[id].covers(m); err != nil {
+						nw.t.Fatal(err)
+					}
+					nw.checked++
+				}
 				inflight = append(inflight, rd.Messages...)
 				nw.applied[id] = append(nw.applied[id], rd.CommittedEntries...)
 				n.Advance(rd)

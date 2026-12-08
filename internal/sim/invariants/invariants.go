@@ -25,6 +25,9 @@ const (
 	ElectionSafety   = "ElectionSafety"
 	VoteUniqueness   = "VoteUniqueness"
 	TermMonotonicity = "TermMonotonicity"
+	// PersistenceOrdering is reported by the simulator's driver when a
+	// message leaves before the state it depends on is durable (P20).
+	PersistenceOrdering = "PersistenceOrdering"
 )
 
 // Violation is a broken safety property.

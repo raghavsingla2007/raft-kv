@@ -1,0 +1,398 @@
+// Package sim is the deterministic simulator (docs/PLAN.md §7.2): one
+// goroutine, a virtual clock, an event queue ordered by (time, seq), SimNet,
+// simulated disk latency and a single seeded PCG random source. A run is a
+// pure function of (profile, seed) for a given commit and Go version.
+package sim
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"fmt"
+	"hash"
+	"io"
+	"math/rand/v2"
+
+	"github.com/raghavsingla2007/raft-kv/internal/raft"
+	"github.com/raghavsingla2007/raft-kv/internal/storage"
+)
+
+// Config configures a simulation run.
+type Config struct {
+	Seed    uint64
+	Profile Profile
+	// Trace, if non-nil, receives one text line per processed event.
+	Trace io.Writer
+}
+
+// simNode is the simulator's driver state for one Raft node.
+type simNode struct {
+	id          raft.ID
+	rn          *raft.Node
+	st          *storage.MemStorage
+	rand        *rand.Rand
+	alive       bool
+	incarnation uint64
+	// pending is the outstanding Ready, waiting for its sync-complete event.
+	pending *raft.Ready
+	// tickMicros is this node's tick interval, including clock skew.
+	tickMicros int64
+}
+
+// Sim is one simulated cluster. It is single-threaded and not safe for
+// concurrent use.
+type Sim struct {
+	prof  Profile
+	rng   *rand.Rand
+	now   int64
+	seq   uint64
+	q     eventQueue
+	ids   []raft.ID
+	nodes []*simNode
+	net   *Net
+
+	hash   hash.Hash
+	trace  io.Writer
+	steps  uint64
+	err    error
+	tbuf   []byte
+	seedLn string
+}
+
+// New builds a cluster of prof.Nodes nodes with IDs 1..n and schedules their
+// first ticks. Every random choice derives from cfg.Seed.
+func New(cfg Config) (*Sim, error) {
+	p := cfg.Profile
+	if err := p.Validate(); err != nil {
+		return nil, err
+	}
+	s := &Sim{
+		prof:  p,
+		rng:   rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9e3779b97f4a7c15)),
+		net:   newNet(p.Nodes, p.Net),
+		hash:  sha256.New(),
+		trace: cfg.Trace,
+	}
+	s.seedLn = fmt.Sprintf("seed=%d profile=%s/v%d", cfg.Seed, p.Name, p.Version)
+	for i := range p.Nodes {
+		s.ids = append(s.ids, raft.ID(i+1))
+	}
+	// Per-node randomness and clock skew come from the master RNG, in node
+	// order, at construction (docs/PLAN.md §7.2).
+	for i, id := range s.ids {
+		nd := &simNode{
+			id:   id,
+			st:   storage.NewMemStorage(),
+			rand: rand.New(rand.NewPCG(s.rng.Uint64(), s.rng.Uint64())),
+		}
+		skew := int64(0)
+		if p.ClockSkewPercent > 0 {
+			skew = uniform(s.rng, -int64(p.ClockSkewPercent)*10, int64(p.ClockSkewPercent)*10)
+		}
+		nd.tickMicros = max(1, p.TickMicros*(1000+skew)/1000)
+		s.nodes = append(s.nodes, nd)
+		if err := s.start(i); err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
+}
+
+// start creates node i's raft.Node from its durable state and schedules its
+// first tick at a random offset within one tick interval.
+func (s *Sim) start(i int) error {
+	nd := s.nodes[i]
+	rs, err := nd.st.Load()
+	if err != nil {
+		return err
+	}
+	rn, err := raft.NewNode(raft.Config{
+		ID:             nd.id,
+		Peers:          s.ids,
+		ElectionTicks:  s.prof.ElectionTicks,
+		HeartbeatTicks: s.prof.HeartbeatTicks,
+		Rand:           nd.rand,
+	}, rs)
+	if err != nil {
+		return err
+	}
+	nd.rn = rn
+	nd.alive = true
+	nd.incarnation++
+	nd.pending = nil
+	s.schedule(&event{at: s.now + uniform(s.rng, 0, nd.tickMicros-1), kind: evTick, node: i, incarnation: nd.incarnation})
+	return nil
+}
+
+func (s *Sim) schedule(e *event) {
+	s.seq++
+	e.seq = s.seq
+	s.q.push(e)
+}
+
+// Schedule runs fn at virtual time at (or now, if at is in the past). label
+// appears in the trace. Scenarios use it for partitions and other actions.
+func (s *Sim) Schedule(at int64, label string, fn func()) {
+	s.schedule(&event{at: max(at, s.now), kind: evFunc, fn: fn, label: label})
+}
+
+// Now returns the current virtual time in microseconds.
+func (s *Sim) Now() int64 { return s.now }
+
+// IDs returns the node IDs in order.
+func (s *Sim) IDs() []raft.ID { return append([]raft.ID(nil), s.ids...) }
+
+// Steps returns the number of events processed so far.
+func (s *Sim) Steps() uint64 { return s.steps }
+
+// Net returns the simulated network, for partitions and weather.
+func (s *Sim) Net() *Net { return s.net }
+
+// Profile returns the run's profile.
+func (s *Sim) Profile() Profile { return s.prof }
+
+// ReproArgs describes the run's seed and profile.
+func (s *Sim) ReproArgs() string { return s.seedLn }
+
+func (s *Sim) pos(id raft.ID) int {
+	i := int(id) - 1
+	if i < 0 || i >= len(s.nodes) {
+		panic(fmt.Sprintf("sim: unknown node %d", id))
+	}
+	return i
+}
+
+// Status returns node id's Raft status.
+func (s *Sim) Status(id raft.ID) raft.Status { return s.nodes[s.pos(id)].rn.Status() }
+
+// Alive reports whether node id is running.
+func (s *Sim) Alive(id raft.ID) bool { return s.nodes[s.pos(id)].alive }
+
+// Storage returns node id's storage (read-only use by checks and tests).
+func (s *Sim) Storage(id raft.ID) *storage.MemStorage { return s.nodes[s.pos(id)].st }
+
+// Isolate cuts every link to and from node id.
+func (s *Sim) Isolate(id raft.ID) { s.net.Isolate(s.pos(id)) }
+
+// SetLink sets the directed link from -> to.
+func (s *Sim) SetLink(from, to raft.ID, up bool) { s.net.SetLink(s.pos(from), s.pos(to), up) }
+
+// Heal restores every link.
+func (s *Sim) Heal() { s.net.Heal() }
+
+// TraceHash returns the hex SHA-256 of the trace so far. Two runs with the
+// same seed, profile, commit and Go version produce the same hash.
+func (s *Sim) TraceHash() string { return hex.EncodeToString(s.hash.Sum(nil)) }
+
+// Err returns the first error the run hit, if any.
+func (s *Sim) Err() error { return s.err }
+
+func (s *Sim) fail(err error) {
+	if s.err == nil {
+		s.err = fmt.Errorf("t=%dus: %w", s.now, err)
+	}
+}
+
+// Step processes the next event. It returns false if the queue is empty.
+func (s *Sim) Step() (bool, error) {
+	if s.err != nil {
+		return false, s.err
+	}
+	if s.q.len() == 0 {
+		return false, nil
+	}
+	e := s.q.pop()
+	s.now = e.at
+	s.steps++
+	s.process(e)
+	return true, s.err
+}
+
+// RunUntil processes every event with time <= t, then sets the clock to t.
+func (s *Sim) RunUntil(t int64) error {
+	for s.err == nil && s.q.len() > 0 && s.q.peek().at <= t {
+		if _, err := s.Step(); err != nil {
+			return err
+		}
+	}
+	if s.err != nil {
+		return s.err
+	}
+	s.now = max(s.now, t)
+	return nil
+}
+
+// RunFor runs for d microseconds of virtual time.
+func (s *Sim) RunFor(d int64) error { return s.RunUntil(s.now + d) }
+
+// RunUntilCond processes events until cond holds (checked after every event)
+// or the virtual time would pass deadline. It reports whether cond held.
+func (s *Sim) RunUntilCond(deadline int64, cond func() bool) (bool, error) {
+	if cond() {
+		return true, nil
+	}
+	for s.err == nil && s.q.len() > 0 && s.q.peek().at <= deadline {
+		if _, err := s.Step(); err != nil {
+			return false, err
+		}
+		if cond() {
+			return true, nil
+		}
+	}
+	if s.err != nil {
+		return false, s.err
+	}
+	s.now = max(s.now, deadline)
+	return false, nil
+}
+
+func (s *Sim) process(e *event) {
+	switch e.kind {
+	case evFunc:
+		s.record(e, -1, nil)
+		e.fn()
+		return
+	case evTick:
+		nd := s.nodes[e.node]
+		if !nd.alive || e.incarnation != nd.incarnation {
+			return
+		}
+		nd.rn.Tick()
+		s.record(e, e.node, nil)
+		s.pump(e.node)
+		s.schedule(&event{at: s.now + nd.tickMicros, kind: evTick, node: e.node, incarnation: nd.incarnation})
+	case evDeliver:
+		nd := s.nodes[e.node]
+		from := int(e.msg.From) - 1
+		if !nd.alive || !s.net.Up(from, e.node) {
+			s.record(e, e.node, &e.msg) // dropped at delivery
+			return
+		}
+		if err := nd.rn.Step(e.msg); err != nil {
+			s.fail(err)
+			return
+		}
+		s.record(e, e.node, &e.msg)
+		s.pump(e.node)
+	case evSyncComplete:
+		s.syncComplete(e)
+	}
+}
+
+// pump takes the node's next Ready, if any and if none is outstanding. Its
+// persistence goes to MemStorage as pending, and a sync-complete event is
+// scheduled after a disk latency drawn from the profile; a Ready with
+// nothing to persist completes after zero latency (docs/PLAN.md §4.2).
+func (s *Sim) pump(i int) {
+	nd := s.nodes[i]
+	if !nd.alive || nd.pending != nil || !nd.rn.HasReady() {
+		return
+	}
+	rd := nd.rn.Ready()
+	nd.pending = &rd
+	var lat int64
+	if rd.MustPersist() {
+		if err := nd.st.Save(rd.HardState, rd.TruncateFrom, rd.Entries, rd.Snapshot); err != nil {
+			s.fail(fmt.Errorf("node %d: save: %w", nd.id, err))
+			return
+		}
+		lat = s.prof.Disk.draw(s.rng)
+	}
+	s.schedule(&event{at: s.now + lat, kind: evSyncComplete, node: i, incarnation: nd.incarnation})
+}
+
+// syncComplete finishes node i's outstanding Ready: the saved state becomes
+// durable, and only now are its messages released, its committed entries
+// applied and Advance called (docs/PLAN.md §4.2).
+func (s *Sim) syncComplete(e *event) {
+	nd := s.nodes[e.node]
+	if !nd.alive || e.incarnation != nd.incarnation || nd.pending == nil {
+		return // the node crashed after Save: the Ready never completes
+	}
+	rd := *nd.pending
+	nd.pending = nil
+	if rd.MustPersist() {
+		if err := nd.st.CompleteSync(); err != nil {
+			s.fail(fmt.Errorf("node %d: %w", nd.id, err))
+			return
+		}
+	}
+	s.record(e, e.node, nil)
+	for _, m := range rd.Messages {
+		s.send(m)
+	}
+	nd.rn.Advance(rd)
+	s.pump(e.node)
+}
+
+// send hands a released message to SimNet.
+func (s *Sim) send(m raft.Message) {
+	from, to := int(m.From)-1, int(m.To)-1
+	if from < 0 || from >= len(s.nodes) || to < 0 || to >= len(s.nodes) {
+		s.fail(fmt.Errorf("message %v from %d to unknown node %d", m.Type, m.From, m.To))
+		return
+	}
+	for _, d := range s.net.plan(s.rng, from, to) {
+		s.schedule(&event{at: s.now + d, kind: evDeliver, node: to, msg: m})
+	}
+}
+
+// record appends one event to the trace hash (and the text trace): time,
+// kind, node, message fields and the node's resulting state. It contains
+// only integers and IDs, never pointers (docs/PLAN.md §7.2).
+func (s *Sim) record(e *event, node int, m *raft.Message) {
+	b := s.tbuf[:0]
+	b = binary.LittleEndian.AppendUint64(b, uint64(s.now))
+	b = append(b, byte(e.kind))
+	b = binary.LittleEndian.AppendUint64(b, uint64(int64(node)))
+	if m != nil {
+		b = append(b, byte(m.Type))
+		for _, v := range []uint64{
+			uint64(m.From), uint64(m.To), m.Term, m.LastLogIndex, m.LastLogTerm,
+			m.PrevLogIndex, m.PrevLogTerm, uint64(len(m.Entries)), m.LeaderCommit,
+			m.MatchIndex, m.ConflictIndex, m.ConflictTerm,
+		} {
+			b = binary.LittleEndian.AppendUint64(b, v)
+		}
+		b = append(b, boolByte(m.VoteGranted), boolByte(m.Success))
+	}
+	var st raft.Status
+	if node >= 0 && s.nodes[node].alive {
+		st = s.nodes[node].rn.Status()
+		b = append(b, byte(st.Role))
+		for _, v := range []uint64{st.Term, uint64(st.Vote), uint64(st.Lead), st.Commit, st.LastIndex} {
+			b = binary.LittleEndian.AppendUint64(b, v)
+		}
+	}
+	if e.kind == evFunc {
+		b = append(b, e.label...)
+	}
+	s.hash.Write(b)
+	s.tbuf = b
+	if s.trace != nil {
+		s.writeTrace(e, node, m, st)
+	}
+}
+
+func (s *Sim) writeTrace(e *event, node int, m *raft.Message, st raft.Status) {
+	line := fmt.Sprintf("%12.3fms %-7s", float64(s.now)/1000, e.kind)
+	if e.kind == evFunc {
+		line += " " + e.label
+	} else {
+		line += fmt.Sprintf(" n%d", node+1)
+	}
+	if m != nil {
+		line += fmt.Sprintf(" %s %d->%d t%d", m.Type, m.From, m.To, m.Term)
+	}
+	if node >= 0 && s.nodes[node].alive {
+		line += fmt.Sprintf(" | %s t%d lead=%d commit=%d last=%d", st.Role, st.Term, st.Lead, st.Commit, st.LastIndex)
+	}
+	fmt.Fprintln(s.trace, line)
+}
+
+func boolByte(b bool) byte {
+	if b {
+		return 1
+	}
+	return 0
+}

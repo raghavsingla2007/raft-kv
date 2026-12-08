@@ -58,6 +58,7 @@ func TestNewNode_ValidatesConfig(t *testing.T) {
 		{"zero heartbeat", func(c *Config) { c.HeartbeatTicks = 0 }},
 		{"election not above heartbeat", func(c *Config) { c.ElectionTicks = 1 }},
 		{"negative max entries", func(c *Config) { c.MaxEntriesPerMsg = -1 }},
+		{"negative resend ticks", func(c *Config) { c.ResendTicks = -1 }},
 		{"nil rand", func(c *Config) { c.Rand = nil }},
 	}
 	for _, tt := range tests {

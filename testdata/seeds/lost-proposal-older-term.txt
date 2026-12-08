@@ -1,7 +1,13 @@
 # Crash/restart scenario (internal/sim TestCrashRestart_Scenarios, task 2.6).
-# A proposal accepted by the leader of term 9 at index 95 is lost, and index 95
-# ends up holding an uncommitted term-6 entry that the leader of term 10 held
-# and committed with its no-op. Legal Raft; it exposed a wrong oracle in the
-# scenario test. Replayed by TestRegression_LostProposalReplacedByOlderTermEntry.
-seed=239
+# Found as seed 239 by a 3,000-seed sweep in task 2.6 (the run described
+# below). Task 3.0b changed heartbeat timing, so 239 no longer replays it;
+# the seed was re-pinned to 33, the first lossy seed in which a lost
+# proposal is again replaced by an older-term entry. The regression test
+# fails if the seed stops producing that case.
+# In seed 239, a proposal accepted by the leader of term 9 at index 95 is
+# lost, and index 95 ends up holding an uncommitted term-6 entry that the
+# leader of term 10 held and committed with its no-op. Legal Raft; it
+# exposed a wrong oracle in the scenario test. Replayed by
+# TestRegression_LostProposalReplacedByOlderTermEntry.
+seed=33
 profile=lossy

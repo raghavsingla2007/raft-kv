@@ -172,7 +172,8 @@ func entryRange(m Message) [2]uint64 {
 
 // TestLeader_OneBatchInFlight checks the flow control of §4.5 of the plan:
 // at most one batch carrying entries is in flight per follower; the next
-// batch leaves on a success reply, and the heartbeat resends from nextIndex.
+// batch leaves on a success reply; heartbeats sent while a batch is in
+// flight carry no entries.
 func TestLeader_OneBatchInFlight(t *testing.T) {
 	cfg := testConfig(1, 3)
 	cfg.MaxEntriesPerMsg = 2
@@ -193,11 +194,11 @@ func TestLeader_OneBatchInFlight(t *testing.T) {
 		t.Fatalf("after 5 proposals sent %d appends to node 2 (first %v), want one batch starting at 1", len(apps), apps)
 	}
 
-	// The heartbeat resends from nextIndex with a full batch.
+	// The heartbeat does not resend the batch in flight.
 	n.Tick()
 	apps = appsTo(takeMessages(n), 2)
-	if len(apps) != 1 || entryRange(apps[0]) != [2]uint64{1, 2} {
-		t.Fatalf("heartbeat sent %+v, want one append with entries 1..2", apps)
+	if len(apps) != 1 || len(apps[0].Entries) != 0 || apps[0].PrevLogIndex != 0 {
+		t.Fatalf("heartbeat sent %+v, want one empty append at prev 0", apps)
 	}
 
 	ack := func(match uint64) []Message {
@@ -225,6 +226,158 @@ func TestLeader_OneBatchInFlight(t *testing.T) {
 	}
 	if apps = appsTo(takeMessages(n), 2); len(apps) != 1 || entryRange(apps[0]) != [2]uint64{last + 1, last + 1} {
 		t.Fatalf("proposal to an idle follower sent %+v, want entry %d", apps, last+1)
+	}
+}
+
+// inflightLeader returns a leader of term 1 in a 3-node cluster with
+// ResendTicks = resend, holding entries 1..3, whose first batch to node 2
+// (starting at entry 1) is in flight.
+func inflightLeader(t *testing.T, resend int) *Node {
+	t.Helper()
+	cfg := testConfig(1, 3)
+	cfg.ResendTicks = resend
+	n, err := NewNode(cfg, RestoredState{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forceLeader(n, 1)
+	for n.log.lastIndex() < 3 {
+		if _, _, err := n.Propose([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	takeMessages(n)
+	pr := n.prs[1]
+	if !pr.inflight || pr.next != 1 || pr.inflightEnd < 1 {
+		t.Fatalf("progress %+v, want a batch from 1 in flight", pr)
+	}
+	return n
+}
+
+// TestLeader_NoResendWithinResendTicks: while a batch is unanswered, every
+// heartbeat to that follower is empty for ResendTicks-1 ticks, even when
+// heartbeat replies come back.
+func TestLeader_NoResendWithinResendTicks(t *testing.T) {
+	for _, resend := range []int{2, DefaultResendTicks, 8} {
+		t.Run(fmt.Sprint(resend), func(t *testing.T) {
+			n := inflightLeader(t, resend)
+			for tick := 1; tick < resend; tick++ {
+				n.Tick()
+				apps := appsTo(takeMessages(n), 2)
+				if len(apps) != 1 || len(apps[0].Entries) != 0 {
+					t.Fatalf("tick %d: sent %+v, want one empty heartbeat", tick, apps)
+				}
+				// The heartbeat's reply acknowledges nothing new.
+				mustStep(t, n, Message{Type: MsgAppResp, From: 2, To: 1, Term: 1, Success: true, MatchIndex: apps[0].PrevLogIndex})
+				if apps := appsTo(takeMessages(n), 2); len(apps) != 0 {
+					t.Fatalf("tick %d: a heartbeat reply triggered %+v, want nothing", tick, apps)
+				}
+			}
+		})
+	}
+}
+
+// TestLeader_ResendAfterResendTicks: a batch unanswered for ResendTicks is
+// sent again, once, from nextIndex (so it also carries entries appended
+// since), and its timer restarts.
+func TestLeader_ResendAfterResendTicks(t *testing.T) {
+	for _, resend := range []int{1, DefaultResendTicks} {
+		t.Run(fmt.Sprint(resend), func(t *testing.T) {
+			n := inflightLeader(t, resend)
+			for round := range 3 {
+				var sent []Message
+				for range resend {
+					n.Tick()
+					sent = append(sent, appsTo(takeMessages(n), 2)...)
+				}
+				var batches int
+				for _, m := range sent {
+					if len(m.Entries) > 0 {
+						batches++
+						if entryRange(m) != [2]uint64{1, 3} || m.PrevLogIndex != 0 {
+							t.Fatalf("round %d: resent %+v, want entries 1..3 after prev 0", round, m)
+						}
+					}
+				}
+				if batches != 1 {
+					t.Fatalf("round %d: %d batches in %d ticks, want exactly 1 (%+v)", round, batches, resend, sent)
+				}
+			}
+		})
+	}
+}
+
+// TestLeader_RecoversFromLostBatch: the first batch to a follower is lost;
+// the follower still catches up, through the resend, and the entries
+// commit everywhere.
+func TestLeader_RecoversFromLostBatch(t *testing.T) {
+	nw := newNetwork(t, 3)
+	tickUntilCampaign(t, nw.nodes[1])
+	nw.settle()
+	lost := 0
+	nw.filter = func(m Message) (Message, bool) {
+		if m.Type == MsgApp && m.To == 3 && len(m.Entries) > 0 && lost == 0 {
+			lost++
+			return m, false
+		}
+		return m, true
+	}
+	for i := range 4 {
+		if _, _, err := nw.nodes[1].Propose([]byte{byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nw.settle()
+	if lost != 1 {
+		t.Fatalf("dropped %d batches, want 1", lost)
+	}
+	if sameLog(nw.nodes[1], nw.nodes[3]) {
+		t.Fatal("node 3 caught up without a resend")
+	}
+	for tick := 1; tick <= DefaultResendTicks; tick++ {
+		nw.nodes[1].Tick()
+		nw.settle()
+		if caught := sameLog(nw.nodes[1], nw.nodes[3]); caught != (tick == DefaultResendTicks) {
+			t.Fatalf("tick %d: node 3 caught up = %v, want it exactly at the resend (tick %d)", tick, caught, DefaultResendTicks)
+		}
+	}
+	nw.nodes[1].Tick() // the next heartbeat carries the commit index
+	nw.settle()
+	last := nw.nodes[1].log.lastIndex()
+	for _, id := range nw.ids {
+		if nw.nodes[id].commit != last {
+			t.Fatalf("node %d commit %d, want %d", id, nw.nodes[id].commit, last)
+		}
+	}
+}
+
+// TestAppend_AlreadyHeldEntriesNeedNoWrite: a follower that receives only
+// entries it already holds (a resent or duplicated batch) replies, but its
+// Ready has nothing to persist, so the driver does no disk write.
+func TestAppend_AlreadyHeldEntriesNeedNoWrite(t *testing.T) {
+	f := newFollower(t, 2, logOf(1, 1, 2, 2))
+	tests := []struct {
+		name    string
+		prev    uint64
+		entries []Entry
+	}{
+		{"whole log again", 0, logOf(1, 1, 2, 2)},
+		{"a prefix", 1, logOf(1, 1, 2)[1:]},
+		{"the last entry", 3, logOf(1, 1, 2, 2)[3:]},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prevTerm, _ := f.log.term(tt.prev)
+			mustStep(t, f, Message{Type: MsgApp, From: 2, To: f.id, Term: 2, PrevLogIndex: tt.prev, PrevLogTerm: prevTerm, Entries: tt.entries})
+			rd := f.Ready()
+			if rd.MustPersist() {
+				t.Fatalf("Ready %+v has something to persist, want only the reply", rd)
+			}
+			if len(rd.Messages) != 1 || !rd.Messages[0].Success || rd.Messages[0].MatchIndex != tt.prev+uint64(len(tt.entries)) {
+				t.Fatalf("replies %+v, want one success", rd.Messages)
+			}
+			f.Advance(rd)
+		})
 	}
 }
 

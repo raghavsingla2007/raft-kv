@@ -17,9 +17,15 @@ type progress struct {
 	// match+1.
 	next uint64
 	// inflight is true while an append carrying entries is unanswered.
-	// Only one such batch is sent at a time; a lost batch is resent by the
-	// next heartbeat.
+	// Only one such batch is sent at a time. Heartbeats sent meanwhile carry
+	// no entries; the batch is resent after ResendTicks without its reply,
+	// or at once after a reject.
 	inflight bool
+	// inflightEnd is the last index of the batch in flight: a success reply
+	// with matchIndex >= inflightEnd acknowledges it.
+	inflightEnd uint64
+	// inflightTicks counts the ticks since the batch in flight was sent.
+	inflightTicks int
 }
 
 // resetProgress reinitializes the leader state after an election (Fig. 2,
@@ -76,12 +82,20 @@ func (n *Node) selfPersisted() {
 	}
 }
 
-// bcastAppend sends an append to every peer (§5.3). It is also the
-// heartbeat: heartbeats are ordinary MsgApps that carry whatever entries the
-// peer still lacks, so they double as retransmission (pitfall P12).
-func (n *Node) bcastAppend() {
+// bcastHeartbeat sends the heartbeat to every peer (§5.2). Heartbeats are
+// ordinary MsgApps (pitfall P12): a peer with no batch in flight gets the
+// entries it still lacks, so the heartbeat starts replication after a
+// reply was lost; a peer with a batch in flight gets an empty MsgApp, and
+// the batch itself is resent only after ResendTicks (tickHeartbeat), so a
+// large batch is not sent again on every heartbeat.
+func (n *Node) bcastHeartbeat() {
 	for i, p := range n.peers {
-		if p != n.id {
+		if p == n.id {
+			continue
+		}
+		if n.prs[i].inflight {
+			n.sendEmptyAppend(i)
+		} else {
 			n.sendAppend(i)
 		}
 	}
@@ -89,20 +103,29 @@ func (n *Node) bcastAppend() {
 
 // sendAppend sends peer i the entries [next, next+MaxEntriesPerMsg) after
 // the consistency-check point (next-1, term). An append that carries
-// entries marks the batch in flight.
+// entries marks the batch in flight and restarts its resend timer.
 func (n *Node) sendAppend(i int) {
 	pr := &n.prs[i]
-	prev := pr.next - 1
-	prevTerm, ok := n.log.term(prev)
-	if !ok {
-		panic(fmt.Sprintf("raft: invariant violated: no term for prevLogIndex %d (log [%d,%d])", prev, n.log.firstIndex(), n.log.lastIndex()))
-	}
 	var ents []Entry
-	if hi := min(n.log.lastIndex(), prev+uint64(n.cfg.MaxEntriesPerMsg)); hi >= pr.next {
+	if hi := min(n.log.lastIndex(), pr.next-1+uint64(n.cfg.MaxEntriesPerMsg)); hi >= pr.next {
 		// A copy: the message may outlive a later truncation of our log
 		// (after stepping down), and must not alias its backing array.
 		ents = slices.Clone(n.log.slice(pr.next, hi+1))
 		pr.inflight = true
+		pr.inflightEnd = hi
+		pr.inflightTicks = 0
+	}
+	n.sendAppendWith(i, ents)
+}
+
+// sendEmptyAppend sends peer i a MsgApp without entries at (next-1, term).
+func (n *Node) sendEmptyAppend(i int) { n.sendAppendWith(i, nil) }
+
+func (n *Node) sendAppendWith(i int, ents []Entry) {
+	prev := n.prs[i].next - 1
+	prevTerm, ok := n.log.term(prev)
+	if !ok {
+		panic(fmt.Sprintf("raft: invariant violated: no term for prevLogIndex %d (log [%d,%d])", prev, n.log.firstIndex(), n.log.lastIndex()))
 	}
 	n.send(Message{
 		Type:         MsgApp,
@@ -226,12 +249,17 @@ func (n *Node) handleAppResp(m Message) error {
 		pr.match = m.MatchIndex
 		pr.next = max(pr.next, pr.match+1)
 		n.maybeCommit()
+		if pr.inflight && pr.match < pr.inflightEnd {
+			// A heartbeat's reply (or an older batch's): the batch in
+			// flight is still unanswered, and resending it now would undo
+			// the point of waiting for its reply.
+			return nil
+		}
 		// One batch at a time: the next one leaves as soon as the previous
 		// one is acknowledged.
+		pr.inflight = false
 		if pr.next <= n.log.lastIndex() {
 			n.sendAppend(i)
-		} else {
-			pr.inflight = false
 		}
 		return nil
 	}

@@ -88,7 +88,7 @@ func (n *Node) becomeLeader() {
 	n.electionElapsed = 0
 	n.resetProgress()
 	n.log.append(Entry{Index: n.log.lastIndex() + 1, Term: n.term, Type: EntryNoop})
-	n.bcastAppend()
+	n.sendToIdle()
 	// A single-node cluster commits as soon as the no-op is durable.
 	n.maybeCommit()
 }
@@ -102,12 +102,22 @@ func (n *Node) tickElection() {
 	}
 }
 
-// tickHeartbeat advances the leader's heartbeat timer.
+// tickHeartbeat advances the leader's heartbeat timer and the resend timer
+// of every batch in flight. A batch unanswered for ResendTicks is sent
+// again (§4.5 of the plan); otherwise heartbeats carry no entries.
 func (n *Node) tickHeartbeat() {
+	for i := range n.prs {
+		if pr := &n.prs[i]; pr.inflight {
+			pr.inflightTicks++
+			if pr.inflightTicks >= n.cfg.ResendTicks {
+				n.sendAppend(i)
+			}
+		}
+	}
 	n.heartbeatElapsed++
 	if n.heartbeatElapsed >= n.cfg.HeartbeatTicks {
 		n.heartbeatElapsed = 0
-		n.bcastAppend()
+		n.bcastHeartbeat()
 	}
 }
 

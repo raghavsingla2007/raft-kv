@@ -329,7 +329,10 @@ func TestCommit_IsolatedOldLeaderProposalsAreOverwritten(t *testing.T) {
 	}
 
 	nw.heal()
-	for range 2 {
+	// Node 2's batch to node 1 was lost in the partition; heartbeats carry
+	// no entries while it is in flight, so it goes out again after
+	// ResendTicks.
+	for range DefaultResendTicks + 1 {
 		s[2].Tick()
 		nw.settle()
 	}

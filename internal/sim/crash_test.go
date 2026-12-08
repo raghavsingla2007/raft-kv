@@ -254,8 +254,9 @@ func TestCrashRestart_Scenarios(t *testing.T) {
 }
 
 // TestRegression_LostProposalReplacedByOlderTermEntry replays the seed in
-// testdata/seeds/lost-proposal-older-term.txt. With it, a 3,000-seed sweep
-// of an early version of this scenario found a proposal accepted by the
+// testdata/seeds/lost-proposal-older-term.txt and checks that the run still
+// contains the case it was saved for. A 3,000-seed sweep of an early
+// version of this scenario found a proposal accepted by the
 // leader of term 9 at index 95 that ended up replaced by an entry of term 6.
 // That is legal Raft (the term-9 entry never reached a majority, and the
 // leader of term 10 held the uncommitted term-6 entry and committed it with
@@ -265,6 +266,9 @@ func TestRegression_LostProposalReplacedByOlderTermEntry(t *testing.T) {
 	seed, profile := loadSeed(t, "lost-proposal-older-term")
 	st := runCrashRestart(t, newSim(t, seed, profile))
 	t.Logf("seed %d profile %s: %d lost proposals, %d replaced by an older-term entry", seed, profile, st.lost, st.lostToOlder)
+	if st.lostToOlder == 0 {
+		t.Fatalf("seed %d profile %s no longer produces a lost proposal replaced by an older-term entry: re-pin the seed (the run changed)", seed, profile)
+	}
 }
 
 // loadSeed reads a regression seed file: "key=value" lines for seed and

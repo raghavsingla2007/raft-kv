@@ -48,6 +48,9 @@ func NewNode(cfg Config, rs RestoredState) (*Node, error) {
 	if cfg.MaxEntriesPerMsg == 0 {
 		cfg.MaxEntriesPerMsg = DefaultMaxEntriesPerMsg
 	}
+	if cfg.ResendTicks == 0 {
+		cfg.ResendTicks = DefaultResendTicks
+	}
 	l, err := newRaftLog(rs.Snapshot, rs.Entries)
 	if err != nil {
 		return nil, err

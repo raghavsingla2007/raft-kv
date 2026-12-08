@@ -10,6 +10,10 @@ import (
 // the plan).
 const DefaultMaxEntriesPerMsg = 256
 
+// DefaultResendTicks is how many ticks the leader waits for the reply to a
+// batch of entries before it sends the batch again (§4.5 of the plan).
+const DefaultResendTicks = 5
+
 // Config configures a Node.
 type Config struct {
 	// ID is this node's ID; it must appear in Peers.
@@ -26,6 +30,10 @@ type Config struct {
 	// MaxEntriesPerMsg bounds entries per MsgApp; 0 means
 	// DefaultMaxEntriesPerMsg.
 	MaxEntriesPerMsg int
+	// ResendTicks is how long, in ticks, the leader waits for the reply to
+	// an unacknowledged batch of entries before resending it; heartbeats
+	// in between carry no entries. 0 means DefaultResendTicks.
+	ResendTicks int
 	// Rand supplies election jitter. It must not be nil.
 	Rand Rand
 }
@@ -59,6 +67,9 @@ func (cfg Config) validate() ([]ID, error) {
 	}
 	if cfg.MaxEntriesPerMsg < 0 {
 		return nil, errors.New("raft: config: MaxEntriesPerMsg must be >= 0")
+	}
+	if cfg.ResendTicks < 0 {
+		return nil, errors.New("raft: config: ResendTicks must be >= 0")
 	}
 	if cfg.Rand == nil {
 		return nil, errors.New("raft: config: Rand must not be nil")

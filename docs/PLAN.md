@@ -335,7 +335,7 @@ type Storage interface {
 }
 ```
 
-Drivers call `Save` only when the Ready has something to persist (§4.2).
+Drivers call `Save` only when the Ready has something to persist (§4.2). `Compact` joins the interface with snapshots (task 7.2); until then `Save` rejects a non-nil snapshot. MemStorage adds simulator-only methods: `CompleteSync()`, `HasPending()`, `Crash(mode, rand)` and read-only accessors for invariant checks.
 
 **MemStorage (simulator):** keeps two layers, `durable` and `pending`. `Save` appends one batch (the Ready's records) to `pending`. The simulator later calls `CompleteSync()` from the sync-complete event (§4.2), which folds the oldest pending batch into `durable`. Syncs complete in FIFO order, like a single disk queue (with one Ready outstanding per node there is at most one pending batch anyway). `Crash()` models a power loss at any moment, including **between `Save` and sync completion**:
 - `CrashLoseUnsynced` (default): discard everything pending.

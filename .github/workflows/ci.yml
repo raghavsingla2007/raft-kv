@@ -1,0 +1,37 @@
+# Runs the same check suite as `make check` (CLAUDE.md, docs/PLAN.md §10).
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned in docs/PLAN.md §12; scripts/check.sh verifies the installed version.
+  STATICCHECK_VERSION: v0.8.2
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Install staticcheck
+        run: go install "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}"
+
+      - name: make check
+        run: make check
+
+      - name: Test counts
+        run: make test-count

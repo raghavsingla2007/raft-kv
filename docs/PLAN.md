@@ -662,7 +662,7 @@ Controls for the global cluster:
 
 ## 10. CI/CD (GitHub Actions; free for public repos)
 
-Official actions only: `actions/checkout`, `actions/setup-go` (with `go-version-file: go.mod` and the built-in module cache), `actions/upload-artifact`. Tools are installed with `go install <tool>@<pinned version>` (staticcheck: the version pinned in §12).
+Official actions only: `actions/checkout` (`@v7`), `actions/setup-go` (`@v7`, with `go-version-file: go.mod` and the built-in module cache), `actions/upload-artifact`. `ci.yml` runs `make check` itself, so CI and the local gate cannot drift apart. Tools are installed with `go install <tool>@<pinned version>` (staticcheck: the version pinned in §12).
 
 | Workflow | Trigger | Steps |
 |---|---|---|

@@ -1,6 +1,12 @@
 package sim
 
-import "github.com/raghavsingla2007/raft-kv/internal/raft"
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/raghavsingla2007/raft-kv/internal/raft"
+)
 
 // second is one second of virtual time, in microseconds.
 const second = int64(1_000_000)
@@ -108,4 +114,37 @@ func (q *eventQueue) pop() *event {
 		i = m
 	}
 	return top
+}
+
+// kinds summarizes the pending events by kind (a delivery by its message
+// type), the three most frequent first, in a deterministic order.
+func (q *eventQueue) kinds() string {
+	type kc struct {
+		k string
+		n int
+	}
+	var counts []kc
+	for _, e := range q.h {
+		k := e.kind.String()
+		if e.kind == evDeliver {
+			k += " " + e.msg.Type.String()
+		}
+		i := slices.IndexFunc(counts, func(c kc) bool { return c.k == k })
+		if i < 0 {
+			counts = append(counts, kc{k, 0})
+			i = len(counts) - 1
+		}
+		counts[i].n++
+	}
+	slices.SortStableFunc(counts, func(a, b kc) int {
+		if a.n != b.n {
+			return b.n - a.n
+		}
+		return strings.Compare(a.k, b.k)
+	})
+	var parts []string
+	for _, c := range counts[:min(3, len(counts))] {
+		parts = append(parts, fmt.Sprintf("%d %s", c.n, c.k))
+	}
+	return strings.Join(parts, ", ")
 }

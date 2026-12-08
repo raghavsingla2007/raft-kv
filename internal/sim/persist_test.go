@@ -91,10 +91,9 @@ func TestPersist_CheckDurableBeforeSend(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			c := newPersistChecker()
-			c.cands[voteKey{2, 3}] = logPos{4, 2}
-			// A grant was granted with the voter's log at (4, t2).
-			err := c.check(st, outMsg{m: tt.m, matchTerm: tt.matchTerm, grant: logPos{4, 2}, hasGrant: true})
+			// Durability only; the up-to-date rule of a grant is
+			// VoteUpToDate's (TestPersist_GrantChecksCandidateAgainstVoterLogAtGrant).
+			err := newPersistChecker().checkDurable(st, outMsg{m: tt.m, matchTerm: tt.matchTerm})
 			if !tt.wantErr {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
@@ -151,11 +150,41 @@ func TestPersist_GrantChecksCandidateAgainstVoterLogAtGrant(t *testing.T) {
 				c.cands[voteKey{2, 3}] = tt.cand
 			}
 			m := raft.Message{Type: raft.MsgVoteResp, From: 1, To: 2, Term: 3, VoteGranted: true}
-			err := c.check(st, outMsg{m: m, grant: tt.grant, hasGrant: tt.hasGrant})
+			o := outMsg{m: m, grant: tt.grant, hasGrant: tt.hasGrant}
+			// The grant's durability is PersistenceOrdering's business and
+			// holds in every case; the up-to-date rule is VoteUpToDate's.
+			if err := c.checkDurable(st, o); err != nil {
+				t.Fatalf("checkDurable = %v, want nil", err)
+			}
+			err := c.check(st, o)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("check = %v, want error %v", err, tt.wantErr)
 			}
+			var v *invariants.Violation
+			if err != nil && (!errors.As(err, &v) || v.Property != invariants.VoteUpToDate) {
+				t.Fatalf("err = %v, want a VoteUpToDate violation", err)
+			}
 		})
+	}
+}
+
+// TestPersist_VoteRequestIsRecordedForVoteUpToDate: VoteUpToDate learns
+// each candidate's announced position from its MsgVote as it leaves, and
+// a grant is checked against that position.
+func TestPersist_VoteRequestIsRecordedForVoteUpToDate(t *testing.T) {
+	c := newPersistChecker()
+	req := raft.Message{Type: raft.MsgVote, From: 2, To: 1, Term: 3, LastLogIndex: 2, LastLogTerm: 2}
+	if err := c.checkVoteUpToDate(outMsg{m: req}); err != nil {
+		t.Fatal(err)
+	}
+	grant := raft.Message{Type: raft.MsgVoteResp, From: 1, To: 2, Term: 3, VoteGranted: true}
+	if err := c.checkVoteUpToDate(outMsg{m: grant, grant: logPos{2, 2}, hasGrant: true}); err != nil {
+		t.Fatalf("grant to an up-to-date candidate: %v", err)
+	}
+	err := c.checkVoteUpToDate(outMsg{m: grant, grant: logPos{3, 2}, hasGrant: true})
+	var v *invariants.Violation
+	if !errors.As(err, &v) || v.Property != invariants.VoteUpToDate {
+		t.Fatalf("grant to a candidate behind the voter: err = %v, want a VoteUpToDate violation", err)
 	}
 }
 
@@ -190,6 +219,36 @@ func TestSim_UnsafeReleaseAtSaveIsCaught(t *testing.T) {
 		var v *invariants.Violation
 		if !errors.As(err, &v) || v.Property != invariants.PersistenceOrdering {
 			t.Fatalf("seed %d: err = %v, want a PersistenceOrdering violation", seed, err)
+		}
+	}
+}
+
+// TestSim_EndToEndOnlyTurnsOffTheDriverChecks: with EndToEndOnly the
+// driver-level checks are off, so the release-at-Save driver that
+// TestSim_UnsafeReleaseAtSaveIsCaught stops on is no longer reported as a
+// PersistenceOrdering violation (without crashes it breaks nothing the
+// invariants see); and a run that passes is the same run with and without
+// the checks, because they only read state.
+func TestSim_EndToEndOnlyTurnsOffTheDriverChecks(t *testing.T) {
+	for seed := uint64(1); seed <= 5; seed++ {
+		s, err := New(Config{Seed: seed, Profile: mustProfile(t, "calm"), EndToEndOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.unsafeReleaseAtSave = true
+		if err := s.RunUntil(5 * second); err != nil {
+			t.Fatalf("seed %d: %v, want no violation without the driver-level checks", seed, err)
+		}
+	}
+	p := mustChaosProfile(t, "smoke")
+	for seed := uint64(1); seed <= 3; seed++ {
+		all := runChaos(t, RunOptions{Seed: seed, Profile: p})
+		e2e := runChaos(t, RunOptions{Seed: seed, Profile: p, EndToEndOnly: true})
+		if !all.Pass() || !e2e.Pass() {
+			t.Fatalf("seed %d: %s / %s, want both PASS", seed, all.Summary(), e2e.Summary())
+		}
+		if all.TraceHash != e2e.TraceHash || !e2e.EndToEndOnly {
+			t.Fatalf("seed %d: trace hash %s with the checks, %s without; want the same run", seed, all.TraceHash, e2e.TraceHash)
 		}
 	}
 }

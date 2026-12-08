@@ -74,12 +74,23 @@ type knobProfileResult struct {
 
 // knobResult is one knob's self-test result.
 type knobResult struct {
-	Knob     string                        `json:"knob"`
-	Pitfall  string                        `json:"pitfall"`
+	Knob    string `json:"knob"`
+	Pitfall string `json:"pitfall"`
+	// Profiles has the results with all checks on: the driver-level checks
+	// (PersistenceOrdering, VoteUpToDate), the invariants and Porcupine.
 	Profiles map[string]*knobProfileResult `json:"profiles"`
+	// EndToEnd has the results of the same seeds with the driver-level
+	// checks off: only the invariants and Porcupine can catch the knob.
+	EndToEnd map[string]*knobProfileResult `json:"end_to_end"`
 	// CaughtByChaos: at least one seed of the generic chaos profile
 	// caught it, and every catching seed passed without the knob.
 	CaughtByChaos bool `json:"caught_by_chaos"`
+	// CaughtByChaosEndToEnd is CaughtByChaos with the driver-level checks
+	// off.
+	CaughtByChaosEndToEnd bool `json:"caught_by_chaos_end_to_end"`
+	// BestRateEndToEnd is the highest end-to-end detection rate over the
+	// generic profiles.
+	BestRateEndToEnd float64 `json:"best_rate_end_to_end"`
 	// CaughtByAny: the same for at least one of the generic profiles.
 	CaughtByAny bool `json:"caught_by_any_generic_profile"`
 	// BestRate is the highest detection rate over the generic profiles.
@@ -108,20 +119,29 @@ type selfTestReport struct {
 	Controls map[string]map[sim.Category]int `json:"controls"`
 	Knobs    []*knobResult                   `json:"knobs"`
 	// Metric is the resume metric: N of M injected bugs caught by the
-	// generic chaos profile.
-	Metric        string  `json:"metric"`
-	CaughtByChaos int     `json:"caught_by_chaos"`
-	KnobsTotal    int     `json:"knobs_total"`
-	DetectionMin  float64 `json:"detection_floor"`
-	WallSeconds   float64 `json:"wall_seconds"`
+	// generic chaos profile (all checks on).
+	Metric        string `json:"metric"`
+	CaughtByChaos int    `json:"caught_by_chaos"`
+	// MetricEndToEnd is the same with the driver-level checks off.
+	MetricEndToEnd        string `json:"metric_end_to_end"`
+	CaughtByChaosEndToEnd int    `json:"caught_by_chaos_end_to_end"`
+	// Modes describes the two columns.
+	Modes        map[string]string `json:"modes"`
+	KnobsTotal   int               `json:"knobs_total"`
+	DetectionMin float64           `json:"detection_floor"`
+	WallSeconds  float64           `json:"wall_seconds"`
 }
 
 // runSelfTest runs every knob of the raftbugs build against each generic
-// profile over seeds lo..hi, plus the same seeds without a knob as the
-// control, all on the process pool. It prints a table and writes the
-// results file (-out). The exit status is 1 if a control run fails, if a
-// knob outside belowFloor misses the detection floor on every generic
-// profile, or if a knob in belowFloor now reaches it (update the list).
+// profile over seeds lo..hi, twice: with all checks on and "end-to-end
+// only" (the driver-level PersistenceOrdering and VoteUpToDate checks off,
+// so only the invariants and Porcupine can catch it). The same seeds run
+// without a knob as the control, all on the process pool. It prints a
+// table and writes the results file (-out). The exit status is 1 if a
+// control run fails, if a knob outside belowFloor misses the detection
+// floor with all checks on for every generic profile, or if a knob in
+// belowFloor now reaches it (update the list). The end-to-end column is
+// reported as measured and has no floor.
 func runSelfTest(o options, src bench.Source, lo, hi uint64, stdout, stderr io.Writer) int {
 	knobs := sim.KnobNames()
 	if len(knobs) == 0 {
@@ -144,6 +164,10 @@ func runSelfTest(o options, src bench.Source, lo, hi uint64, stdout, stderr io.W
 		Source: src, Host: bench.HostInfo(), Seeds: fmt.Sprintf("%d-%d", lo, hi), Profiles: profiles,
 		ProfileVersions: map[string]int{}, Controls: map[string]map[sim.Category]int{},
 		KnobsTotal: len(knobs), DetectionMin: detectionFloor,
+		Modes: map[string]string{
+			"profiles":   "all checks: driver-level PersistenceOrdering and VoteUpToDate, the invariants of docs/PLAN.md §7.5, Porcupine",
+			"end_to_end": "end-to-end only: the invariants of docs/PLAN.md §7.5 (Fig. 3 and the others the invariant checker runs) and Porcupine; PersistenceOrdering and VoteUpToDate off",
+		},
 	}
 	var jobs []job
 	for _, p := range profiles {
@@ -154,22 +178,23 @@ func runSelfTest(o options, src bench.Source, lo, hi uint64, stdout, stderr io.W
 		}
 		rep.ProfileVersions[p] = prof.Version
 		rep.Controls[p] = map[sim.Category]int{}
-		for _, k := range append([]string{""}, knobs...) {
-			for seed := lo; seed <= hi; seed++ {
-				jobs = append(jobs, job{Seed: seed, Profile: p, Knob: k})
+		for seed := lo; seed <= hi; seed++ {
+			jobs = append(jobs, job{Seed: seed, Profile: p})
+		}
+		for _, k := range knobs {
+			for _, e2e := range []bool{false, true} {
+				for seed := lo; seed <= hi; seed++ {
+					jobs = append(jobs, job{Seed: seed, Profile: p, Knob: k, EndToEndOnly: e2e})
+				}
 			}
 		}
 	}
-	type key struct {
-		knob, profile string
-		seed          uint64
-	}
-	results := map[key]sim.RunResult{}
+	results := map[runKey]sim.RunResult{}
 	start := time.Now()
 	o.failures = ""
 	done := 0
 	err := runPool(jobs, o.workers, workerArgs(o), func(r sim.RunResult) {
-		results[key{r.Knob, r.Profile, r.Seed}] = r
+		results[runKey{r.Knob, r.Profile, r.Seed, r.EndToEndOnly}] = r
 		if done++; done%100 == 0 || done == len(jobs) {
 			fmt.Fprintf(stdout, "self-test: %d of %d runs done\n", done, len(jobs))
 		}
@@ -183,7 +208,7 @@ func runSelfTest(o options, src bench.Source, lo, hi uint64, stdout, stderr io.W
 	ok := true
 	for _, p := range profiles {
 		for seed := lo; seed <= hi; seed++ {
-			r := results[key{"", p, seed}]
+			r := results[runKey{"", p, seed, false}]
 			rep.Controls[p][r.Category]++
 			if !r.Pass() {
 				ok = false
@@ -192,31 +217,9 @@ func runSelfTest(o options, src bench.Source, lo, hi uint64, stdout, stderr io.W
 		}
 	}
 	for _, k := range knobs {
-		kr := &knobResult{Knob: k, Pitfall: knobPitfalls[k], Profiles: map[string]*knobProfileResult{}}
+		kr := &knobResult{Knob: k, Pitfall: knobPitfalls[k], Profiles: map[string]*knobProfileResult{}, EndToEnd: map[string]*knobProfileResult{}}
 		for _, p := range profiles {
-			pr := &knobProfileResult{Categories: map[string]int{}, CatchingSeeds: []uint64{}, ControlsPass: true}
-			for seed := lo; seed <= hi; seed++ {
-				r := results[key{k, p, seed}]
-				pr.Runs++
-				pr.Categories[categoryLabel(r)]++
-				switch r.Category {
-				case sim.CategoryPass:
-					continue
-				case sim.CategoryLinUnknown:
-					pr.Unknown++
-					continue
-				}
-				pr.Caught++
-				pr.CatchingSeeds = append(pr.CatchingSeeds, seed)
-				if !results[key{"", p, seed}].Pass() {
-					pr.ControlsPass = false
-				}
-				if pr.FirstSeed == 0 {
-					pr.FirstSeed, pr.FirstCategory = seed, categoryLabel(r)
-					pr.FirstRepro = sim.ReproLine(r, o.source, goVersion())
-				}
-			}
-			pr.Rate = float64(pr.Caught) / float64(pr.Runs)
+			pr := evalKnob(results, o.source, k, p, lo, hi, false)
 			kr.Profiles[p] = pr
 			caught := pr.Caught > 0 && pr.ControlsPass
 			kr.CaughtByAny = kr.CaughtByAny || caught
@@ -224,6 +227,16 @@ func runSelfTest(o options, src bench.Source, lo, hi uint64, stdout, stderr io.W
 				kr.CaughtByChaos = caught
 			}
 			kr.BestRate = max(kr.BestRate, pr.Rate)
+
+			pe := evalKnob(results, o.source, k, p, lo, hi, true)
+			kr.EndToEnd[p] = pe
+			if p == "chaos" {
+				kr.CaughtByChaosEndToEnd = pe.Caught > 0 && pe.ControlsPass
+			}
+			kr.BestRateEndToEnd = max(kr.BestRateEndToEnd, pe.Rate)
+		}
+		if kr.CaughtByChaosEndToEnd {
+			rep.CaughtByChaosEndToEnd++
 		}
 		if kr.CaughtByChaos {
 			rep.CaughtByChaos++
@@ -240,6 +253,7 @@ func runSelfTest(o options, src bench.Source, lo, hi uint64, stdout, stderr io.W
 		rep.Knobs = append(rep.Knobs, kr)
 	}
 	rep.Metric = fmt.Sprintf("%d of %d injected bugs caught by the generic chaos profile (seeds %s)", rep.CaughtByChaos, rep.KnobsTotal, rep.Seeds)
+	rep.MetricEndToEnd = fmt.Sprintf("%d of %d injected bugs caught by the generic chaos profile end-to-end only, without the driver-level checks (seeds %s)", rep.CaughtByChaosEndToEnd, rep.KnobsTotal, rep.Seeds)
 	rep.print(stdout)
 	if o.out != "" {
 		if err := writeJSON(o.out, rep); err != nil {
@@ -254,12 +268,54 @@ func runSelfTest(o options, src bench.Source, lo, hi uint64, stdout, stderr io.W
 	return 0
 }
 
-// categoryLabel is a run's category with its safety property or panic
-// detail; numbers in a panic detail become N, so that equal panics group.
+// runKey identifies one self-test run.
+type runKey struct {
+	knob, profile string
+	seed          uint64
+	e2e           bool
+}
+
+// evalKnob summarizes knob k on profile p over seeds lo..hi in one mode.
+// A catching seed must pass in the control (no knob, all checks on); a
+// run that passes with every check passes without the driver-level ones
+// too, since the checks only read state.
+func evalKnob(results map[runKey]sim.RunResult, source, k, p string, lo, hi uint64, e2e bool) *knobProfileResult {
+	pr := &knobProfileResult{Categories: map[string]int{}, CatchingSeeds: []uint64{}, ControlsPass: true}
+	for seed := lo; seed <= hi; seed++ {
+		r := results[runKey{k, p, seed, e2e}]
+		pr.Runs++
+		pr.Categories[categoryLabel(r)]++
+		switch r.Category {
+		case sim.CategoryPass:
+			continue
+		case sim.CategoryLinUnknown:
+			pr.Unknown++
+			continue
+		}
+		pr.Caught++
+		pr.CatchingSeeds = append(pr.CatchingSeeds, seed)
+		if !results[runKey{"", p, seed, false}].Pass() {
+			pr.ControlsPass = false
+		}
+		if pr.FirstSeed == 0 {
+			pr.FirstSeed, pr.FirstCategory = seed, categoryLabel(r)
+			pr.FirstRepro = sim.ReproLine(r, source, goVersion())
+		}
+	}
+	pr.Rate = float64(pr.Caught) / float64(pr.Runs)
+	return pr
+}
+
+// categoryLabel is a run's category with its safety property, what did
+// not settle, or the panic detail; numbers in a panic detail become N, so
+// that equal panics group.
 func categoryLabel(r sim.RunResult) string {
 	switch r.Category {
 	case sim.CategorySafety:
 		return fmt.Sprintf("%s(%s)", r.Category, r.Detail)
+	case sim.CategoryLiveness:
+		why, _, _ := strings.Cut(r.Detail, ";")
+		return fmt.Sprintf("%s(%s)", r.Category, why)
 	case sim.CategoryPanic:
 		d := r.Detail
 		if i := strings.IndexAny(d, "(\n"); i > 0 {
@@ -278,22 +334,33 @@ func (r *selfTestReport) print(w io.Writer) {
 	for _, p := range r.Profiles {
 		fmt.Fprintf(w, "  control (no knob) %s: %d of %d PASS\n", p, r.Controls[p][sim.CategoryPass], r.Controls[p][sim.CategoryPass]+nonPass(r.Controls[p]))
 	}
-	for _, k := range r.Knobs {
-		fmt.Fprintf(w, "  %-18s %-4s", k.Knob, k.Pitfall)
-		for _, p := range r.Profiles {
-			pr := k.Profiles[p]
-			first := "never"
-			if pr.FirstSeed != 0 {
-				first = fmt.Sprintf("first seed %d %s", pr.FirstSeed, pr.FirstCategory)
+	for _, mode := range []struct {
+		name string
+		e2e  bool
+	}{{"(a) all checks", false}, {"(b) end-to-end only (no PersistenceOrdering, no VoteUpToDate)", true}} {
+		fmt.Fprintf(w, "  %s:\n", mode.name)
+		for _, k := range r.Knobs {
+			fmt.Fprintf(w, "    %-18s %-4s", k.Knob, k.Pitfall)
+			prs := k.Profiles
+			if mode.e2e {
+				prs = k.EndToEnd
 			}
-			fmt.Fprintf(w, " | %s %2d/%d (%3.0f%%) %s", p, pr.Caught, pr.Runs, 100*pr.Rate, first)
+			for _, p := range r.Profiles {
+				pr := prs[p]
+				first := "never"
+				if pr.FirstSeed != 0 {
+					first = fmt.Sprintf("first seed %d %s", pr.FirstSeed, pr.FirstCategory)
+				}
+				fmt.Fprintf(w, " | %s %2d/%d (%3.0f%%) %s", p, pr.Caught, pr.Runs, 100*pr.Rate, first)
+			}
+			if k.BelowFloor && !mode.e2e {
+				fmt.Fprintf(w, "  [below %.0f%% on every generic profile; tailored: %s]", 100*detectionFloor, k.Tailored)
+			}
+			fmt.Fprintln(w)
 		}
-		if k.BelowFloor {
-			fmt.Fprintf(w, "  [below %.0f%% on every generic profile; tailored: %s]", 100*detectionFloor, k.Tailored)
-		}
-		fmt.Fprintln(w)
 	}
 	fmt.Fprintln(w, "  "+r.Metric)
+	fmt.Fprintln(w, "  "+r.MetricEndToEnd)
 }
 
 func nonPass(m map[sim.Category]int) int {

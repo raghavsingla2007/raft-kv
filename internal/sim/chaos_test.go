@@ -239,6 +239,17 @@ func TestChaos_ResultCategories(t *testing.T) {
 	}
 }
 
+// TestReproLine_Modes: a run with a knob replays with the raftbugs build
+// and its -knob, and one without the driver-level checks with
+// -end-to-end-only.
+func TestReproLine_Modes(t *testing.T) {
+	r := RunResult{Seed: 7, Profile: "chaos", Knob: "FsyncOff", EndToEndOnly: true, Category: CategoryPass, At: 1}
+	want := "go run -tags raftbugs ./cmd/raftkv-sim -seed 7 -profile chaos -knob FsyncOff -end-to-end-only   # commit c, go, result=PASS"
+	if line := ReproLine(r, "c", "go"); !strings.HasPrefix(line, want) {
+		t.Fatalf("repro line %q, want prefix %q", line, want)
+	}
+}
+
 // TestNemesis_PartitionShapes applies every partition kind to a fresh
 // cluster with a leader and checks the link matrix.
 func TestNemesis_PartitionShapes(t *testing.T) {

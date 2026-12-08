@@ -35,6 +35,13 @@ type Config struct {
 	// Knob names one injected bug of the raftbugs build (KnobNames);
 	// empty for none. Other builds reject a non-empty knob.
 	Knob string
+	// EndToEndOnly turns off the two driver-level checks made when a
+	// message leaves its sender (PersistenceOrdering and VoteUpToDate,
+	// persist.go). The invariant checker and Porcupine still run. The
+	// harness self-test uses it to report what end-to-end checking alone
+	// catches (docs/PLAN.md §7.6). The checks only read state, so a run
+	// that passes is identical with and without them.
+	EndToEndOnly bool
 }
 
 // simNode is the simulator's driver state for one Raft node.
@@ -86,7 +93,9 @@ type Sim struct {
 
 	inv     *invariants.Checker
 	persist *persistChecker
-	onSend  func(now int64, m raft.Message)
+	// driverChecks enables the persist checks (false with EndToEndOnly).
+	driverChecks bool
+	onSend       func(now int64, m raft.Message)
 	// onDeliver, if set (tests only), sees every message delivered to a
 	// running node, with the recipient's status just before it steps it.
 	onDeliver func(now int64, m raft.Message, to raft.Status)
@@ -103,12 +112,14 @@ type Sim struct {
 	// on (P21). They are legal and change nothing.
 	staleApplies int
 
-	hash   hash.Hash
-	trace  io.Writer
-	steps  uint64
-	err    error
-	tbuf   []byte
-	seedLn string
+	hash  hash.Hash
+	trace io.Writer
+	steps uint64
+	// maxQueue is the peak number of pending events.
+	maxQueue int
+	err      error
+	tbuf     []byte
+	seedLn   string
 
 	// unsafeReleaseAtSave sends a Ready's messages at Save instead of at
 	// its sync completion, breaking the driver contract on purpose. Only
@@ -148,6 +159,8 @@ func New(cfg Config) (*Sim, error) {
 		onSend:  cfg.OnSend,
 		onApply: cfg.OnApply,
 		persist: newPersistChecker(),
+
+		driverChecks: !cfg.EndToEndOnly,
 	}
 	s.seedLn = fmt.Sprintf("seed=%d profile=%s/v%d", cfg.Seed, p.Name, p.Version)
 	if len(p.BatchSizes) > 0 {
@@ -211,11 +224,42 @@ func (s *Sim) start(i int) error {
 	return nil
 }
 
+// MaxPendingEvents bounds the event queue. A correct run stays orders of
+// magnitude below it (the chaos reports record the peak per run); only a
+// broken system can exceed it, for example a message storm in which
+// duplicated replies each trigger another send and the number of messages
+// in flight grows exponentially while virtual time barely moves. The run
+// then stops with an *EventBudgetError (a LIVENESS_FAILURE) instead of
+// exhausting memory.
+const MaxPendingEvents = 100_000
+
+// EventBudgetError stops a run whose event queue reached MaxPendingEvents.
+type EventBudgetError struct {
+	Pending int
+	// Kinds counts the pending events by kind, e.g. "deliver MsgAppResp".
+	Kinds string
+}
+
+// Error implements error.
+func (e *EventBudgetError) Error() string {
+	return fmt.Sprintf("event budget exceeded: %d pending events (%s); a message storm", e.Pending, e.Kinds)
+}
+
 func (s *Sim) schedule(e *event) {
+	if s.q.len() >= MaxPendingEvents {
+		if s.err == nil {
+			s.fail(&EventBudgetError{Pending: s.q.len(), Kinds: s.q.kinds()})
+		}
+		return
+	}
 	s.seq++
 	e.seq = s.seq
 	s.q.push(e)
+	s.maxQueue = max(s.maxQueue, s.q.len())
 }
+
+// MaxQueue returns the largest number of pending events so far.
+func (s *Sim) MaxQueue() int { return s.maxQueue }
 
 // Schedule runs fn at virtual time at (or now, if at is in the past). label
 // appears in the trace. Scenarios use it for partitions and other actions.
@@ -692,13 +736,16 @@ func (s *Sim) send(o outMsg) {
 		return
 	}
 	// The driver contract (docs/PLAN.md §4.2, P20): nothing leaves before
-	// the persistence it depends on has completed.
-	if err := s.persist.check(s.nodes[from].st, o); err != nil {
-		var v *invariants.Violation
-		if errors.As(err, &v) {
-			v.Time = s.now
+	// the persistence it depends on has completed; and a granted vote
+	// respects §5.4.1 (VoteUpToDate).
+	if s.driverChecks {
+		if err := s.persist.check(s.nodes[from].st, o); err != nil {
+			var v *invariants.Violation
+			if errors.As(err, &v) {
+				v.Time = s.now
+			}
+			s.fail(err)
 		}
-		s.fail(err)
 	}
 	if err := s.inv.OnSend(s.now, m); err != nil {
 		s.fail(err)

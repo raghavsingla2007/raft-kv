@@ -4,6 +4,7 @@ package sim
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -66,5 +67,22 @@ func TestHarnessKnobs_Names(t *testing.T) {
 		if _, err := New(Config{Seed: 1, Profile: mustProfile(t, "calm"), Knob: k}); err != nil {
 			t.Fatalf("knob %s: %v", k, err)
 		}
+	}
+}
+
+// TestRegression_EndToEndMessageStorm: with the driver-level checks off
+// (end-to-end only), FsyncOff lets a follower forget entries it
+// acknowledged; the leader keeps resending above them, every reject
+// triggers another send at once, and with 30% duplication the messages in
+// flight grow exponentially while virtual time stalls. Before the event
+// budget this run hung its worker and grew to gigabytes (found by the
+// task-5.0a self-test); it must now end quickly as a LIVENESS_FAILURE.
+func TestRegression_EndToEndMessageStorm(t *testing.T) {
+	r := runChaos(t, RunOptions{Seed: 3, Profile: mustChaosProfile(t, "dup-heavy"), Knob: "FsyncOff", EndToEndOnly: true})
+	if r.Category != CategoryLiveness || !strings.Contains(r.Error, "event budget exceeded") {
+		t.Fatalf("seed stale: re-pin: %s (%s), want a LIVENESS_FAILURE from the event budget", r.Summary(), r.Error)
+	}
+	if r.MaxPendingEvents < MaxPendingEvents-1 {
+		t.Fatalf("peak pending events %d, want the budget %d", r.MaxPendingEvents, MaxPendingEvents)
 	}
 }

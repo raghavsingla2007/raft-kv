@@ -49,6 +49,10 @@ const (
 	// PersistenceOrdering is reported by the simulator's driver when a
 	// message leaves before the state it depends on is durable (P20).
 	PersistenceOrdering = "PersistenceOrdering"
+	// VoteUpToDate is reported by the simulator's driver when a granted
+	// vote leaves for a candidate whose announced last log position is
+	// behind the voter's log at the moment it granted (§5.4.1, P4).
+	VoteUpToDate = "VoteUpToDate"
 )
 
 // Violation is a broken safety property.

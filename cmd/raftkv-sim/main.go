@@ -44,6 +44,7 @@ type options struct {
 	seeds      string
 	profile    string
 	knob       string
+	e2eOnly    bool
 	selftest   bool
 	profiles   string
 	knobs      string
@@ -64,6 +65,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs.StringVar(&o.seeds, "seeds", "", "run a range of seeds `A-B` (inclusive) in a process pool")
 	fs.StringVar(&o.profile, "profile", "chaos", "chaos profile: "+strings.Join(sim.ChaosProfileNames(), ", "))
 	fs.StringVar(&o.knob, "knob", "", "inject one bug (raftbugs build): "+strings.Join(sim.KnobNames(), ", "))
+	fs.BoolVar(&o.e2eOnly, "end-to-end-only", false, "turn off the driver-level checks (PersistenceOrdering, VoteUpToDate); invariants and Porcupine still run")
 	fs.BoolVar(&o.selftest, "selftest", false, "run the harness self-test over -seeds (raftbugs build)")
 	fs.StringVar(&o.profiles, "profiles", "chaos,dup-heavy", "generic profiles of the -selftest")
 	fs.StringVar(&o.knobs, "knobs", "", "knobs of the -selftest, comma-separated (empty: all)")
@@ -83,8 +85,8 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	if !o.worker && (o.seed == 0) == (o.seeds == "") {
 		return o, errors.New("give exactly one of -seed N or -seeds A-B")
 	}
-	if o.selftest && (o.seeds == "" || o.knob != "") {
-		return o, errors.New("-selftest needs -seeds and no -knob")
+	if o.selftest && (o.seeds == "" || o.knob != "" || o.e2eOnly) {
+		return o, errors.New("-selftest needs -seeds and no -knob or -end-to-end-only (it runs both modes)")
 	}
 	if o.workers < 1 {
 		return o, errors.New("-j must be at least 1")
@@ -154,7 +156,7 @@ func goVersion() string { return runtime.Version() }
 
 // runOne runs a single seed in process, with an optional text trace.
 func runOne(o options, prof sim.ChaosProfile, stdout, stderr io.Writer) int {
-	ro := sim.RunOptions{Seed: o.seed, Profile: prof, Knob: o.knob, LinTimeout: o.linTimeout}
+	ro := sim.RunOptions{Seed: o.seed, Profile: prof, Knob: o.knob, LinTimeout: o.linTimeout, EndToEndOnly: o.e2eOnly}
 	if o.trace != "" {
 		f, err := os.Create(o.trace)
 		if err != nil {
@@ -191,6 +193,8 @@ type job struct {
 	Seed    uint64 `json:"seed"`
 	Profile string `json:"profile"`
 	Knob    string `json:"knob,omitempty"`
+	// EndToEndOnly turns off the driver-level checks for this run.
+	EndToEndOnly bool `json:"end_to_end_only,omitempty"`
 }
 
 // serveWorker runs the jobs read from stdin, one JSON line each, and
@@ -207,7 +211,7 @@ func serveWorker(o options, stdin io.Reader, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		res, err := sim.RunChaos(sim.RunOptions{Seed: j.Seed, Profile: prof, Knob: j.Knob, LinTimeout: o.linTimeout})
+		res, err := sim.RunChaos(sim.RunOptions{Seed: j.Seed, Profile: prof, Knob: j.Knob, LinTimeout: o.linTimeout, EndToEndOnly: j.EndToEndOnly})
 		if err != nil {
 			return err
 		}

@@ -22,7 +22,7 @@ import (
 func runMany(o options, prof sim.ChaosProfile, src bench.Source, lo, hi uint64, stdout, stderr io.Writer) int {
 	var jobs []job
 	for seed := lo; seed <= hi; seed++ {
-		jobs = append(jobs, job{Seed: seed, Profile: prof.Name, Knob: o.knob})
+		jobs = append(jobs, job{Seed: seed, Profile: prof.Name, Knob: o.knob, EndToEndOnly: o.e2eOnly})
 	}
 	start := time.Now()
 	var results []sim.RunResult
@@ -105,6 +105,9 @@ type report struct {
 	Source  bench.Source     `json:"source"`
 	Host    bench.Host       `json:"host"`
 	Profile sim.ChaosProfile `json:"profile"`
+	// EndToEndOnly is set if the driver-level checks were off
+	// (-end-to-end-only).
+	EndToEndOnly bool `json:"end_to_end_only,omitempty"`
 	// LinTimeoutOverride is -lin-timeout, if set.
 	LinTimeoutOverride string `json:"lin_timeout_override,omitempty"`
 	Seeds              string `json:"seeds"`
@@ -120,15 +123,19 @@ type report struct {
 	LowCoverageThreshold int `json:"low_coverage_threshold"`
 	// Per-run distributions; OpsPerKey is over every key history of every
 	// run, PorcupineMs over every run that was checked.
-	CompletedOpsPerRun dist           `json:"completed_ops_per_run"`
-	UnknownOpsPerRun   dist           `json:"unknown_ops_per_run"`
-	OpsPerKey          dist           `json:"ops_per_key"`
-	PorcupineMs        dist           `json:"porcupine_ms"`
-	RunWallMs          dist           `json:"run_wall_ms"`
-	WallSeconds        float64        `json:"wall_seconds"`
-	Faults             sim.FaultStats `json:"faults_total"`
-	Failures           []failure      `json:"failures"`
-	Caveats            []string       `json:"caveats"`
+	CompletedOpsPerRun dist `json:"completed_ops_per_run"`
+	UnknownOpsPerRun   dist `json:"unknown_ops_per_run"`
+	OpsPerKey          dist `json:"ops_per_key"`
+	PorcupineMs        dist `json:"porcupine_ms"`
+	RunWallMs          dist `json:"run_wall_ms"`
+	// PendingEventsPeak is each run's peak event-queue length; the
+	// simulator stops a run at sim.MaxPendingEvents.
+	PendingEventsPeak dist           `json:"pending_events_peak"`
+	PendingEventsMax  int            `json:"pending_events_budget"`
+	WallSeconds       float64        `json:"wall_seconds"`
+	Faults            sim.FaultStats `json:"faults_total"`
+	Failures          []failure      `json:"failures"`
+	Caveats           []string       `json:"caveats"`
 }
 
 func newReport(prof sim.ChaosProfile, src bench.Source, host bench.Host, o options, lo, hi uint64, results []sim.RunResult, wall time.Duration) *report {
@@ -143,7 +150,7 @@ func newReport(prof sim.ChaosProfile, src bench.Source, host bench.Host, o optio
 	})
 	r := &report{
 		Schema: 1, Kind: "chaos", Date: time.Now().Format(time.RFC3339),
-		Source: src, Host: host, Profile: prof,
+		Source: src, Host: host, Profile: prof, EndToEndOnly: o.e2eOnly,
 		Seeds: fmt.Sprintf("%d-%d", lo, hi), Workers: o.workers, Runs: len(results),
 		Counts: map[sim.Category]int{}, SafetyByProperty: map[string]int{},
 		LowCoverageThreshold: sim.LowCoverageOps,
@@ -160,7 +167,7 @@ func newReport(prof sim.ChaosProfile, src bench.Source, host bench.Host, o optio
 	for _, c := range sim.Categories() {
 		r.Counts[c] = 0
 	}
-	var completed, unknown, perKey, lin, runWall []float64
+	var completed, unknown, perKey, lin, runWall, peak []float64
 	for _, res := range results {
 		r.Counts[res.Category]++
 		if res.Category == sim.CategorySafety {
@@ -178,6 +185,7 @@ func newReport(prof sim.ChaosProfile, src bench.Source, host bench.Host, o optio
 			lin = append(lin, float64(res.LinMicros)/1000)
 		}
 		runWall = append(runWall, float64(res.WallMicros)/1000)
+		peak = append(peak, float64(res.MaxPendingEvents))
 		r.Faults.Add(res.Faults)
 		if !res.Pass() {
 			r.Failures = append(r.Failures, failure{Seed: res.Seed, Category: res.Category, Detail: res.Detail,
@@ -189,6 +197,8 @@ func newReport(prof sim.ChaosProfile, src bench.Source, host bench.Host, o optio
 	r.OpsPerKey = newDist(perKey)
 	r.PorcupineMs = newDist(lin)
 	r.RunWallMs = newDist(runWall)
+	r.PendingEventsPeak = newDist(peak)
+	r.PendingEventsMax = sim.MaxPendingEvents
 	return r
 }
 
@@ -214,8 +224,8 @@ func (r *report) print(w io.Writer) {
 	c, u := r.CompletedOpsPerRun, r.UnknownOpsPerRun
 	fmt.Fprintf(w, "  completed ops per run: min %.0f, p10 %.0f, median %.0f, max %.0f; unknown ops per run: min %.0f, p10 %.0f, median %.0f, max %.0f\n",
 		c.Min, c.P10, c.Median, c.Max, u.Min, u.P10, u.Median, u.Max)
-	fmt.Fprintf(w, "  ops per key: max %.0f, p99 %.0f; Porcupine per run: max %.1fms, p99 %.1fms; run wall: median %.0fms, max %.0fms\n",
-		r.OpsPerKey.Max, r.OpsPerKey.P99, r.PorcupineMs.Max, r.PorcupineMs.P99, r.RunWallMs.Median, r.RunWallMs.Max)
+	fmt.Fprintf(w, "  ops per key: max %.0f, p99 %.0f; Porcupine per run: max %.1fms, p99 %.1fms; run wall: median %.0fms, max %.0fms; peak pending events: max %.0f (budget %d)\n",
+		r.OpsPerKey.Max, r.OpsPerKey.P99, r.PorcupineMs.Max, r.PorcupineMs.P99, r.RunWallMs.Median, r.RunWallMs.Max, r.PendingEventsPeak.Max, r.PendingEventsMax)
 }
 
 // write writes the report as indented JSON, creating the directory.
@@ -246,6 +256,9 @@ func saveFailure(o options, prof sim.ChaosProfile, res sim.RunResult) error {
 	if res.Knob != "" {
 		name = fmt.Sprintf("%s-%s-seed%d", res.Profile, res.Knob, res.Seed)
 	}
+	if res.EndToEndOnly {
+		name += "-e2e"
+	}
 	base := filepath.Join(o.failures, name)
 	f, err := os.Create(base + ".trace.gz")
 	if err != nil {
@@ -255,7 +268,7 @@ func saveFailure(o options, prof sim.ChaosProfile, res sim.RunResult) error {
 	zw := gzip.NewWriter(f)
 	tail := &lineTail{max: traceTailLines}
 	bw := bufio.NewWriter(io.MultiWriter(zw, tail))
-	replay, err := sim.RunChaos(sim.RunOptions{Seed: res.Seed, Profile: prof, Knob: res.Knob, LinTimeout: o.linTimeout, Trace: bw})
+	replay, err := sim.RunChaos(sim.RunOptions{Seed: res.Seed, Profile: prof, Knob: res.Knob, LinTimeout: o.linTimeout, EndToEndOnly: res.EndToEndOnly, Trace: bw})
 	if err != nil {
 		return err
 	}

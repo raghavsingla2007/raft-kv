@@ -217,6 +217,8 @@ type RunOptions struct {
 	Trace io.Writer
 	// LinTimeout overrides the profile's Porcupine budget if positive.
 	LinTimeout time.Duration
+	// EndToEndOnly turns off the driver-level checks (Config.EndToEndOnly).
+	EndToEndOnly bool
 
 	// Test hooks: setup runs right after the cluster is built, afterHeal
 	// right after the heal at ChaosEnd, and beforeLin right before the
@@ -228,10 +230,12 @@ type RunOptions struct {
 
 // RunResult is the outcome of one chaos run.
 type RunResult struct {
-	Seed     uint64   `json:"seed"`
-	Profile  string   `json:"profile"`
-	Knob     string   `json:"knob,omitempty"`
-	Category Category `json:"category"`
+	Seed    uint64 `json:"seed"`
+	Profile string `json:"profile"`
+	Knob    string `json:"knob,omitempty"`
+	// EndToEndOnly is set for a run without the driver-level checks.
+	EndToEndOnly bool     `json:"end_to_end_only,omitempty"`
+	Category     Category `json:"category"`
 	// Detail is the violated property (SAFETY_VIOLATION), what did not
 	// settle (LIVENESS_FAILURE) or the panic value (PANIC).
 	Detail string `json:"detail,omitempty"`
@@ -251,7 +255,10 @@ type RunResult struct {
 	// LinMicros its wall-clock time.
 	OpsPerKey []int `json:"ops_per_key,omitempty"`
 	// MaxEntriesPerMsg is the run's batch size (0: the raft default).
-	MaxEntriesPerMsg int        `json:"max_entries_per_msg"`
+	MaxEntriesPerMsg int `json:"max_entries_per_msg"`
+	// MaxPendingEvents is the run's peak event-queue length (the budget
+	// is MaxPendingEvents).
+	MaxPendingEvents int        `json:"max_pending_events"`
 	LinMicros        int64      `json:"lin_us"`
 	WallMicros       int64      `json:"wall_us"`
 	Faults           FaultStats `json:"faults"`
@@ -291,11 +298,15 @@ func (r RunResult) Summary() string {
 
 // ReproLine is the one-line repro of a run (docs/PLAN.md §7.3): the command
 // that replays it, then the commit, the Go version and the result. A run
-// with an injected bug replays with the raftbugs build and its -knob.
+// with an injected bug replays with the raftbugs build and its -knob, and
+// one without the driver-level checks with -end-to-end-only.
 func ReproLine(r RunResult, commit, goVersion string) string {
 	cmd := fmt.Sprintf("go run ./cmd/raftkv-sim -seed %d -profile %s", r.Seed, r.Profile)
 	if r.Knob != "" {
 		cmd = fmt.Sprintf("go run -tags raftbugs ./cmd/raftkv-sim -seed %d -profile %s -knob %s", r.Seed, r.Profile, r.Knob)
+	}
+	if r.EndToEndOnly {
+		cmd += " -end-to-end-only"
 	}
 	return fmt.Sprintf("%s   # commit %s, %s, result=%s", cmd, commit, goVersion, r.Summary())
 }
@@ -315,7 +326,7 @@ func RunChaos(o RunOptions) (res RunResult, err error) {
 		return RunResult{}, err
 	}
 	start := time.Now()
-	res = RunResult{Seed: o.Seed, Profile: p.Name, Knob: o.Knob}
+	res = RunResult{Seed: o.Seed, Profile: p.Name, Knob: o.Knob, EndToEndOnly: o.EndToEndOnly}
 	var s *Sim
 	defer func() {
 		if v := recover(); v != nil {
@@ -329,11 +340,12 @@ func RunChaos(o RunOptions) (res RunResult, err error) {
 			}
 			res.Steps = s.steps
 			res.TraceHash = s.TraceHash()
+			res.MaxPendingEvents = s.maxQueue
 		}
 		res.WallMicros = time.Since(start).Microseconds()
 	}()
 
-	s, err = New(Config{Seed: o.Seed, Profile: p.Cluster, Trace: o.Trace, Knob: o.Knob})
+	s, err = New(Config{Seed: o.Seed, Profile: p.Cluster, Trace: o.Trace, Knob: o.Knob, EndToEndOnly: o.EndToEndOnly})
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -484,12 +496,18 @@ func (s *Sim) settleState(why string) string {
 }
 
 // classifyErr sets the category of a run stopped by err: a broken
-// invariant is a SAFETY_VIOLATION, anything else a PANIC.
+// invariant is a SAFETY_VIOLATION, an exceeded event budget (a message
+// storm) a LIVENESS_FAILURE, anything else a PANIC.
 func (r *RunResult) classifyErr(err error) {
 	r.Error = err.Error()
 	var v *invariants.Violation
 	if errors.As(err, &v) {
 		r.Category, r.Detail, r.At = CategorySafety, v.Property, v.Time
+		return
+	}
+	var eb *EventBudgetError
+	if errors.As(err, &eb) {
+		r.Category, r.Detail = CategoryLiveness, "event budget exceeded (message storm)"
 		return
 	}
 	r.Category, r.Detail = CategoryPanic, "error"

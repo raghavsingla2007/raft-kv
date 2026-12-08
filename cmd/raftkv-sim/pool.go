@@ -97,7 +97,7 @@ func serveQueue(self string, args []string, queue <-chan job, report func(sim.Ru
 		if w == nil {
 			var err error
 			if w, err = startWorker(self, args); err != nil {
-				report(sim.RunResult{Seed: j.Seed, Profile: j.Profile, Knob: j.Knob, Category: sim.CategoryPanic,
+				report(sim.RunResult{Seed: j.Seed, Profile: j.Profile, Knob: j.Knob, EndToEndOnly: j.EndToEndOnly, Category: sim.CategoryPanic,
 					Detail: "worker process did not start", Error: err.Error()})
 				w = nil
 				continue
@@ -106,7 +106,7 @@ func serveQueue(self string, args []string, queue <-chan job, report func(sim.Ru
 		res, err := w.do(j)
 		if err != nil {
 			w.stop()
-			res = sim.RunResult{Seed: j.Seed, Profile: j.Profile, Knob: j.Knob, Category: sim.CategoryPanic,
+			res = sim.RunResult{Seed: j.Seed, Profile: j.Profile, Knob: j.Knob, EndToEndOnly: j.EndToEndOnly, Category: sim.CategoryPanic,
 				Detail: "worker process died", Error: fmt.Sprintf("%v; worker stderr:\n%s", err, w.stderr)}
 			w = nil
 		}
@@ -133,8 +133,9 @@ func (w *worker) do(j job) (sim.RunResult, error) {
 	if err := json.Unmarshal(w.out.Bytes(), &res); err != nil {
 		return sim.RunResult{}, err
 	}
-	if res.Seed != j.Seed || res.Profile != j.Profile || res.Knob != j.Knob {
-		return sim.RunResult{}, fmt.Errorf("worker answered %d/%s/%s for job %d/%s/%s", res.Seed, res.Profile, res.Knob, j.Seed, j.Profile, j.Knob)
+	if res.Seed != j.Seed || res.Profile != j.Profile || res.Knob != j.Knob || res.EndToEndOnly != j.EndToEndOnly {
+		return sim.RunResult{}, fmt.Errorf("worker answered %d/%s/%s/e2e=%v for job %d/%s/%s/e2e=%v",
+			res.Seed, res.Profile, res.Knob, res.EndToEndOnly, j.Seed, j.Profile, j.Knob, j.EndToEndOnly)
 	}
 	return res, nil
 }

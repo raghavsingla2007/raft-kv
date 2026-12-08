@@ -53,6 +53,13 @@ func TestParseFlags_NeedsExactlyOneSeedMode(t *testing.T) {
 	if _, err := parseFlags([]string{"-seed", "1"}, &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}
+	// The self-test runs both modes itself.
+	if _, err := parseFlags([]string{"-selftest", "-seeds", "1-2", "-end-to-end-only"}, &bytes.Buffer{}); err == nil {
+		t.Fatal("parseFlags accepted -selftest with -end-to-end-only")
+	}
+	if o, err := parseFlags([]string{"-seed", "1", "-end-to-end-only"}, &bytes.Buffer{}); err != nil || !o.e2eOnly {
+		t.Fatalf("-end-to-end-only: %+v, %v", o, err)
+	}
 }
 
 func TestPercentile_NearestRank(t *testing.T) {
@@ -170,7 +177,9 @@ func TestCategoryLabel(t *testing.T) {
 		{sim.RunResult{Category: sim.CategorySafety, Detail: "ElectionSafety"}, "SAFETY_VIOLATION(ElectionSafety)"},
 		{sim.RunResult{Category: sim.CategoryPanic, Detail: "raft: invariant violated: node 5 would truncate committed entry 66 (commit 70)"},
 			"PANIC(raft: invariant violated: node N would truncate committed entry N)"},
-		{sim.RunResult{Category: sim.CategoryLiveness, Detail: "x"}, "LIVENESS_FAILURE"},
+		{sim.RunResult{Category: sim.CategoryLiveness, Detail: "event budget exceeded (message storm)"}, "LIVENESS_FAILURE(event budget exceeded (message storm))"},
+		{sim.RunResult{Category: sim.CategoryLiveness, Detail: "final reads did not finish; n1 down"}, "LIVENESS_FAILURE(final reads did not finish)"},
+		{sim.RunResult{Category: sim.CategoryLinUnknown}, "LINEARIZABILITY_UNKNOWN"},
 	}
 	for _, tt := range tests {
 		if got := categoryLabel(tt.r); got != tt.want {

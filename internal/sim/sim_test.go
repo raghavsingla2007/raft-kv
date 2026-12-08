@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"errors"
 	"math/rand/v2"
 	"strings"
 	"testing"
@@ -241,5 +242,29 @@ func TestSim_RunUntilCondStopsWhenTrue(t *testing.T) {
 	ok, err = s.RunUntilCond(200_000, func() bool { return false })
 	if err != nil || ok || s.Now() != 200_000 {
 		t.Fatalf("RunUntilCond = %v, %v at %d; want false, nil at 200000", ok, err, s.Now())
+	}
+}
+
+// TestSim_EventBudgetStopsTheRun: once MaxPendingEvents events are
+// pending, scheduling another one stops the run with an
+// *EventBudgetError naming what is pending, instead of growing the queue
+// without bound; a chaos run classifies it as LIVENESS_FAILURE.
+func TestSim_EventBudgetStopsTheRun(t *testing.T) {
+	s := newSim(t, 1, "calm")
+	for i := 0; s.q.len() < MaxPendingEvents; i++ {
+		s.Schedule(int64(i), "filler", func() {})
+	}
+	s.Schedule(0, "one too many", func() {})
+	var eb *EventBudgetError
+	if !errors.As(s.Err(), &eb) || eb.Pending != MaxPendingEvents || !strings.Contains(eb.Kinds, "func") {
+		t.Fatalf("err = %v, want an EventBudgetError at %d pending events", s.Err(), MaxPendingEvents)
+	}
+	if s.q.len() != MaxPendingEvents || s.MaxQueue() != MaxPendingEvents {
+		t.Fatalf("queue %d, peak %d after the budget; want %d", s.q.len(), s.MaxQueue(), MaxPendingEvents)
+	}
+	var r RunResult
+	r.classifyErr(s.Err())
+	if r.Category != CategoryLiveness {
+		t.Fatalf("classified as %s, want %s", r.Category, CategoryLiveness)
 	}
 }

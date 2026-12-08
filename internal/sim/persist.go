@@ -58,13 +58,21 @@ type grantKey struct {
 	term        uint64
 }
 
-// persistChecker checks the driver contract at the moment a message leaves
-// its sender (docs/PLAN.md §4.5 persistence ordering, pitfall P20): the
-// sender has no sync in progress, and everything the message announces or
-// acknowledges is already durable, compared by (index, term) and not just
-// by log length. A follower that truncates at i and writes a new entry at i
-// keeps its length, so a count alone would accept an acknowledgment of the
-// new entry while the durable log still holds the old one.
+// persistChecker holds the two driver-level checks the simulator runs at
+// the moment a message leaves its sender. Both are separate from the Fig. 3
+// invariants (internal/sim/invariants), and the harness self-test reports
+// what is caught with and without them (docs/PLAN.md §7.6).
+//
+//   - PersistenceOrdering (durability before send, docs/PLAN.md §4.5,
+//     pitfall P20): the sender has no sync in progress, and everything the
+//     message announces or acknowledges is already durable, compared by
+//     (index, term) and not just by log length. A follower that truncates
+//     at i and writes a new entry at i keeps its length, so a count alone
+//     would accept an acknowledgment of the new entry while the durable log
+//     still holds the old one.
+//   - VoteUpToDate (§5.4.1, pitfall P4): a granted vote goes only to a
+//     candidate whose announced last log position is at least as
+//     up-to-date as the voter's log when it granted.
 type persistChecker struct {
 	// cands records the last log position each candidate announced in its
 	// MsgVotes, to check the grants it receives. Only looked up by key.
@@ -88,9 +96,17 @@ func (c *persistChecker) recordGrant(k grantKey, pos logPos) {
 	}
 }
 
-// check reports a PersistenceOrdering violation if m, sent from a node with
-// storage st, depends on state that is not durable. matchTerm is the
-// outMsg's matchTerm.
+// check runs both driver-level checks on m, sent from a node with storage
+// st: PersistenceOrdering first, then VoteUpToDate.
+func (c *persistChecker) check(st *storage.MemStorage, o outMsg) error {
+	if err := c.checkDurable(st, o); err != nil {
+		return err
+	}
+	return c.checkVoteUpToDate(o)
+}
+
+// checkDurable reports a PersistenceOrdering violation if m depends on
+// state that is not durable. o.matchTerm is the outMsg's matchTerm.
 //
 //   - Every message: the durable currentTerm is at least m.Term (P2).
 //   - A durable term above m.Term covers everything below: the node can
@@ -100,29 +116,55 @@ func (c *persistChecker) recordGrant(k grantKey, pos logPos) {
 //     LastLogIndex has term LastLogTerm, unless the durable log already
 //     holds entries of m.Term (a leader of that term exists and the
 //     candidacy is over, so the request can win nothing).
-//   - Granted MsgVoteResp: the vote is durable (P1), and the candidate's
-//     announced last position is at least as up-to-date (§5.4.1) as the
-//     voter's log when it granted the vote. Not its durable log when the
-//     reply leaves: in between, the leader of the vote's term may have
-//     appended entries of any term to the voter, in the same Ready.
+//   - Granted MsgVoteResp: the vote is durable (P1).
 //   - MsgApp: the durable entries at PrevLogIndex and at every carried
 //     index have the carried terms.
 //   - Successful MsgAppResp: the durable entry at MatchIndex has matchTerm.
 //
 // Content is checked first, so a violation names what was not durable;
 // then no sync may be pending at all.
-func (c *persistChecker) check(st *storage.MemStorage, o outMsg) error {
-	m := o.m
-	if m.Type == raft.MsgVote {
-		c.cands[voteKey{m.From, m.Term}] = logPos{m.LastLogIndex, m.LastLogTerm}
-	}
+func (c *persistChecker) checkDurable(st *storage.MemStorage, o outMsg) error {
 	if err := c.content(st, o); err != nil {
 		return err
 	}
 	if st.HasPending() {
-		return persistViolation(m, "its Ready's sync has not completed")
+		return persistViolation(o.m, "its Ready's sync has not completed")
 	}
 	return nil
+}
+
+// checkVoteUpToDate records the last position each MsgVote announces and
+// reports a VoteUpToDate violation for a granted MsgVoteResp whose
+// candidate's announced last position is not at least as up-to-date
+// (§5.4.1) as the voter's log when it granted the vote. Not its durable
+// log when the reply leaves: in between, the leader of the vote's term may
+// have appended entries of any term to the voter, in the same Ready
+// (regression seed vote-grant-vs-later-appends).
+func (c *persistChecker) checkVoteUpToDate(o outMsg) error {
+	m := o.m
+	switch {
+	case m.Type == raft.MsgVote:
+		c.cands[voteKey{m.From, m.Term}] = logPos{m.LastLogIndex, m.LastLogTerm}
+		return nil
+	case m.Type != raft.MsgVoteResp || !m.VoteGranted:
+		return nil
+	}
+	cand, ok := c.cands[voteKey{m.To, m.Term}]
+	if !ok {
+		return voteViolation(m, "granted a vote that node %d never requested", m.To)
+	}
+	if !o.hasGrant {
+		return voteViolation(m, "granted a vote the driver never saw it grant")
+	}
+	if own := o.grant; !upToDate(cand, own) {
+		return voteViolation(m, "candidate's last log (%d, t%d) is behind the voter's log (%d, t%d) when it granted", cand.index, cand.term, own.index, own.term)
+	}
+	return nil
+}
+
+func voteViolation(m raft.Message, format string, args ...any) error {
+	return &invariants.Violation{Property: invariants.VoteUpToDate,
+		Detail: fmt.Sprintf("node %d sent %v to %d in term %d: ", m.From, m.Type, m.To, m.Term) + fmt.Sprintf(format, args...)}
 }
 
 func persistViolation(m raft.Message, format string, args ...any) error {
@@ -156,16 +198,6 @@ func (c *persistChecker) content(st *storage.MemStorage, o outMsg) error {
 		}
 		if hs.Vote != m.To {
 			return persistViolation(m, "granted a vote but the durable vote is %d (P1)", hs.Vote)
-		}
-		cand, ok := c.cands[voteKey{m.To, m.Term}]
-		if !ok {
-			return persistViolation(m, "granted a vote that node %d never requested", m.To)
-		}
-		if !o.hasGrant {
-			return persistViolation(m, "granted a vote the driver never saw it grant")
-		}
-		if own := o.grant; !upToDate(cand, own) {
-			return persistViolation(m, "candidate's last log (%d, t%d) is behind the voter's log (%d, t%d) when it granted", cand.index, cand.term, own.index, own.term)
 		}
 	case raft.MsgApp:
 		if err := durableAt(st, m, "prevLog", m.PrevLogIndex, m.PrevLogTerm); err != nil {

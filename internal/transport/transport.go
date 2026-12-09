@@ -30,6 +30,12 @@ const (
 	// MaxMessageBytes is the largest gRPC message the transport sends or
 	// accepts.
 	MaxMessageBytes = 64 << 20
+	// ClientKeepaliveTime is how long a connection with an open stream
+	// may be idle before the client pings the peer (gRPC's minimum).
+	ClientKeepaliveTime = 10 * time.Second
+	// ClientKeepaliveTimeout is how long the client waits for the ping's
+	// answer before it closes the connection.
+	ClientKeepaliveTimeout = 5 * time.Second
 )
 
 // Config configures a Transport.
@@ -161,7 +167,7 @@ func (t *Transport) runPeer(p *peer) {
 	conn, err := grpc.NewClient(p.addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(MaxMessageBytes)),
-		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 10 * time.Second, Timeout: 5 * time.Second}),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: ClientKeepaliveTime, Timeout: ClientKeepaliveTimeout}),
 	)
 	if err != nil {
 		// Only a malformed target fails here; nothing can be sent.
@@ -319,10 +325,25 @@ func NewServer(deliver Deliver, logf func(format string, args ...any)) *Server {
 // Register registers the service on g.
 func (s *Server) Register(g *grpc.Server) { pb.RegisterRaftServer(g, s) }
 
-// ServerOptions are the gRPC server options the transport needs (message
-// size limit).
+// ServerKeepaliveMinTime is the shortest interval between client pings
+// the server accepts. It must not exceed ClientKeepaliveTime: gRPC's
+// default (5 minutes) made the server answer the third early ping on an
+// idle stream with a too_many_pings GoAway, which cut the stream and
+// dropped the next message (TestRegression_IdleStreamSurvivesKeepalivePings).
+const ServerKeepaliveMinTime = ClientKeepaliveTime / 2
+
+// ServerOptions are the gRPC server options the transport needs: the
+// message size limit, and a keepalive enforcement policy that accepts the
+// pings of every transport client (ClientKeepaliveTime), also on a
+// connection without an open stream.
 func ServerOptions() []grpc.ServerOption {
-	return []grpc.ServerOption{grpc.MaxRecvMsgSize(MaxMessageBytes)}
+	return []grpc.ServerOption{
+		grpc.MaxRecvMsgSize(MaxMessageBytes),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             ServerKeepaliveMinTime,
+			PermitWithoutStream: true,
+		}),
+	}
 }
 
 // Stream implements pb.RaftServer.

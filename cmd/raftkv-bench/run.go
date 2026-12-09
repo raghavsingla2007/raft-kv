@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -38,6 +39,13 @@ func workloadNames() []string {
 
 // runOptions are the flags of the run command.
 type runOptions struct {
+	// clusterBin, if set, is the raftkv-server binary of a cluster of
+	// nodes processes the run starts itself (WAL under dataDir, a
+	// temporary directory if empty), with the server flags of cfg.
+	clusterBin string
+	nodes      int
+	dataDir    string
+	reqTimeout time.Duration
 	servers    map[clientsm.ServerID]string
 	pids       map[string]int
 	workload   string
@@ -63,10 +71,12 @@ func parseRunFlags(args []string, stderr io.Writer) (runOptions, error) {
 		Transport: "gRPC client stream per peer", WAL: "file WAL, one write and one fsync per Ready",
 	}}
 	var servers, pids string
-	var requestTimeout time.Duration
 	fs := flag.NewFlagSet("raftkv-bench run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&servers, "servers", "", "the cluster: `ID=host:port,...`")
+	fs.StringVar(&o.clusterBin, "cluster-bin", "", "start a localhost cluster of this raftkv-server `binary` with the server flags below (instead of -servers)")
+	fs.IntVar(&o.nodes, "nodes", 5, "nodes of the -cluster-bin cluster")
+	fs.StringVar(&o.dataDir, "data-dir", "", "directory of the -cluster-bin cluster's WALs and logs (default: a temporary directory, removed afterwards)")
+	fs.StringVar(&servers, "servers", "", "an already running cluster: `ID=host:port,...`")
 	fs.StringVar(&pids, "server-pids", "", "server process IDs `ID=pid,...`, for their memory at the end")
 	fs.StringVar(&o.workload, "workload", "write", "workload: "+strings.Join(workloadNames(), ", "))
 	fs.IntVar(&o.clients, "clients", 32, "closed-loop clients (sessions), each with one request outstanding")
@@ -82,11 +92,11 @@ func parseRunFlags(args []string, stderr io.Writer) (runOptions, error) {
 	fs.DurationVar(&o.attemptTimeout, "attempt-timeout", 500*time.Millisecond, "client per-attempt timeout")
 	fs.DurationVar(&o.opTimeout, "op-timeout", 10*time.Second, "client operation deadline (then the outcome is unknown, an error)")
 	fs.BoolVar(&o.cfg.Fsync, "fsync", true, "the servers fsync the WAL (false: UNSAFE comparison only)")
-	fs.IntVar(&o.cfg.TickMs, "tick-ms", 10, "the servers' tick interval, recorded in the results")
-	fs.IntVar(&o.cfg.ElectionTicks, "election-ticks", 15, "the servers' election ticks (D9), recorded in the results")
-	fs.IntVar(&o.cfg.HeartbeatTicks, "heartbeat-ticks", 1, "the servers' heartbeat ticks, recorded in the results")
-	fs.DurationVar(&requestTimeout, "request-timeout", 2*time.Second, "the servers' request timeout, recorded in the results")
-	fs.StringVar(&o.cfg.ReadMode, "read-mode", "log", "the servers' read mode, recorded in the results")
+	fs.IntVar(&o.cfg.TickMs, "tick-ms", 10, "the servers' tick interval")
+	fs.IntVar(&o.cfg.ElectionTicks, "election-ticks", 15, "the servers' election ticks (D9)")
+	fs.IntVar(&o.cfg.HeartbeatTicks, "heartbeat-ticks", 1, "the servers' heartbeat ticks")
+	fs.DurationVar(&o.reqTimeout, "request-timeout", 2*time.Second, "the servers' request timeout")
+	fs.StringVar(&o.cfg.ReadMode, "read-mode", "log", "the servers' read mode")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
@@ -94,12 +104,22 @@ func parseRunFlags(args []string, stderr io.Writer) (runOptions, error) {
 		return o, fmt.Errorf("unexpected arguments %v", fs.Args())
 	}
 	o.cfg.Unsafe = !o.cfg.Fsync
-	o.cfg.RequestTimeoutMs = requestTimeout.Milliseconds()
+	o.cfg.RequestTimeoutMs = o.reqTimeout.Milliseconds()
 	var err error
-	if o.servers, err = parseServers(servers); err != nil {
-		return o, err
+	switch {
+	case o.clusterBin != "" && servers != "":
+		return o, errors.New("give -cluster-bin or -servers, not both")
+	case o.clusterBin != "":
+		if o.nodes < 1 {
+			return o, errors.New("-nodes must be at least 1")
+		}
+		o.cfg.Nodes = o.nodes
+	default:
+		if o.servers, err = parseServers(servers); err != nil {
+			return o, err
+		}
+		o.cfg.Nodes = len(o.servers)
 	}
-	o.cfg.Nodes = len(o.servers)
 	if o.pids, err = parsePIDs(pids); err != nil {
 		return o, err
 	}
@@ -204,6 +224,31 @@ func runBenchmark(ctx context.Context, o runOptions, readNoise func() bench.Nois
 		res.NoisyReasons = []string{}
 	}
 
+	pids := func() map[string]int { return o.pids }
+	if o.clusterBin != "" {
+		dir := o.dataDir
+		if dir == "" {
+			tmp, err := os.MkdirTemp("", "raftkv-bench-")
+			if err != nil {
+				return nil, err
+			}
+			defer os.RemoveAll(tmp)
+			dir = tmp
+		}
+		cl, err := bench.StartCluster(bench.ClusterSpec{
+			Bin: o.clusterBin, Nodes: o.nodes, Dir: dir, Fsync: o.cfg.Fsync, TickMs: o.cfg.TickMs,
+			ElectionTicks: o.cfg.ElectionTicks, HeartbeatTicks: o.cfg.HeartbeatTicks, RequestTimeout: o.reqTimeout,
+		})
+		if err != nil {
+			return nil, err
+		}
+		defer cl.Stop()
+		fmt.Fprintf(log, "started %d-node cluster %s (WAL under %s)\n", o.nodes, cl.Peers(), dir)
+		if o.servers, err = parseServers(cl.Peers()); err != nil {
+			return nil, err
+		}
+		pids = cl.PIDs
+	}
 	b, err := newBencher(o)
 	if err != nil {
 		return nil, err
@@ -229,7 +274,7 @@ func runBenchmark(ctx context.Context, o runOptions, readNoise func() bench.Nois
 	res.Results = bench.Summarize(reps)
 	res.Env.End = readNoise()
 	res.Env.ServerRSSMB = map[string]float64{}
-	for id, pid := range o.pids {
+	for id, pid := range pids() {
 		res.Env.ServerRSSMB[id] = bench.ProcessRSSMB(pid)
 	}
 	return res, nil

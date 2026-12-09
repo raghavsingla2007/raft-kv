@@ -7,12 +7,16 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/raghavsingla2007/raft-kv/internal/bench"
+	"github.com/raghavsingla2007/raft-kv/internal/client"
 	"github.com/raghavsingla2007/raft-kv/internal/raft"
 	"github.com/raghavsingla2007/raft-kv/internal/server"
 )
@@ -140,4 +144,122 @@ func TestPreflight_WaitsForTheLoadToFall(t *testing.T) {
 	if n.Load1 != 9 || waited > 1 {
 		t.Fatalf("no settle time: load %v after %.1fs", n.Load1, waited)
 	}
+}
+
+var (
+	serverBinOnce sync.Once
+	serverBin     string
+	serverBinErr  error
+)
+
+// buildServer builds cmd/raftkv-server once per test binary.
+func buildServer(t *testing.T) string {
+	t.Helper()
+	serverBinOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "raftkv-bench-test-")
+		if err != nil {
+			serverBinErr = err
+			return
+		}
+		serverBin = filepath.Join(dir, "raftkv-server")
+		out, err := exec.Command("go", "build", "-o", serverBin, "github.com/raghavsingla2007/raft-kv/cmd/raftkv-server").CombinedOutput()
+		if err != nil {
+			serverBinErr = fmt.Errorf("go build: %v\n%s", err, out)
+		}
+	})
+	if serverBinErr != nil {
+		t.Fatal(serverBinErr)
+	}
+	return serverBin
+}
+
+// TestRun_ManagedCluster: with -cluster-bin the run starts its own cluster
+// of server processes with the recorded flags, records their memory, and
+// stops them afterwards.
+func TestRun_ManagedCluster(t *testing.T) {
+	if testing.Short() {
+		t.Skip("server processes; runs without -short")
+	}
+	bin := buildServer(t)
+	dir := t.TempDir()
+	out := filepath.Join(dir, "r.json")
+	var stdout, stderr bytes.Buffer
+	args := []string{"run", "-cluster-bin", bin, "-nodes", "3", "-data-dir", dir, "-election-ticks", "12", "-workload", "write",
+		"-clients", "2", "-warmup", "100ms", "-duration", "300ms", "-reps", "1", "-keys", "20", "-settle-load", "0", "-out", out}
+	if code := run(args, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d\n%s\n%s", code, &stdout, &stderr)
+	}
+	var r bench.BenchResult
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.Config.Nodes != 3 || r.Config.ElectionTicks != 12 || len(r.Env.ServerRSSMB) != 3 || r.Results.Reps[0].Ops == 0 {
+		t.Fatalf("config %+v, rss %v, reps %+v", r.Config, r.Env.ServerRSSMB, r.Results.Reps)
+	}
+	for id, rss := range r.Env.ServerRSSMB {
+		if rss <= 0 {
+			t.Fatalf("node %s RSS %v", id, rss)
+		}
+	}
+	log, err := os.ReadFile(filepath.Join(dir, "n1.log"))
+	if err != nil || !strings.Contains(string(log), "election_ticks=12") || !strings.Contains(string(log), "stopped") {
+		t.Fatalf("node 1 log (want its flags and a graceful stop): %v\n%s", err, log)
+	}
+}
+
+// TestCluster_KillAndRestart: a killed node's process is gone and the
+// others elect a leader and serve; a restarted node rejoins from its WAL.
+func TestCluster_KillAndRestart(t *testing.T) {
+	if testing.Short() {
+		t.Skip("server processes; runs without -short")
+	}
+	cl, err := bench.StartCluster(bench.ClusterSpec{Bin: buildServer(t), Nodes: 3, Dir: t.TempDir(), Fsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Stop()
+	servers, err := parseServers(cl.Peers())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := client.New(client.Config{Servers: servers, OpTimeout: 20 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx := context.Background()
+	if err := c.Put(ctx, "a", []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	pid := cl.PID(1)
+	if err := cl.Kill(1); err != nil {
+		t.Fatal(err)
+	}
+	if cl.PID(1) != 0 || len(cl.PIDs()) != 2 || syscall.Kill(pid, 0) == nil {
+		t.Fatalf("node 1 (pid %d) still running after Kill", pid)
+	}
+	if err := c.Put(ctx, "b", []byte("2")); err != nil {
+		t.Fatalf("write with node 1 down: %v", err)
+	}
+	if err := cl.Start(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Kill(2); err != nil { // node 1 is now needed for every quorum
+		t.Fatal(err)
+	}
+	if v, found, err := c.Get(ctx, "b"); err != nil || !found || string(v) != "2" {
+		t.Fatalf("read after restart: %q %v %v", v, found, err)
+	}
+}
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if serverBin != "" {
+		os.RemoveAll(filepath.Dir(serverBin))
+	}
+	os.Exit(code)
 }

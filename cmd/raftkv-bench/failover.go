@@ -37,7 +37,7 @@ type failoverOptions struct {
 
 func parseFailoverFlags(args []string, stderr io.Writer) (failoverOptions, error) {
 	o := failoverOptions{cfg: bench.ClusterConfig{
-		MaxEntriesPerMsg: 256, MaxInflightMsgs: 1, Snapshots: "not implemented (chunk 7)", ReadMode: "log",
+		MaxEntriesPerMsg: 256, MaxInflightMsgs: 1, Snapshots: "on: a snapshot every snapshot_threshold applied entries, the log before it compacted", ReadMode: "log",
 		Transport: "gRPC client stream per peer", WAL: "file WAL, one write and one fsync per Ready",
 	}}
 	fs := flag.NewFlagSet("raftkv-bench failover", flag.ContinueOnError)
@@ -59,6 +59,7 @@ func parseFailoverFlags(args []string, stderr io.Writer) (failoverOptions, error
 	fs.IntVar(&o.cfg.ElectionTicks, "election-ticks", 15, "the servers' election ticks (D9)")
 	fs.IntVar(&o.cfg.HeartbeatTicks, "heartbeat-ticks", 1, "the servers' heartbeat ticks")
 	fs.DurationVar(&o.reqTimeout, "request-timeout", 2*time.Second, "the servers' request timeout")
+	fs.IntVar(&o.cfg.SnapshotThreshold, "snapshot-threshold", 10_000, "the servers' snapshot threshold in applied entries (docs/PLAN.md §6)")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
@@ -248,6 +249,7 @@ func runFailover(ctx context.Context, o failoverOptions, log io.Writer) (*failov
 	cl, err := bench.StartCluster(bench.ClusterSpec{
 		Bin: o.clusterBin, Nodes: o.nodes, Dir: dir, Fsync: o.cfg.Fsync, TickMs: o.cfg.TickMs,
 		ElectionTicks: o.cfg.ElectionTicks, HeartbeatTicks: o.cfg.HeartbeatTicks, RequestTimeout: o.reqTimeout,
+		SnapshotThreshold: o.cfg.SnapshotThreshold,
 	})
 	if err != nil {
 		return nil, err

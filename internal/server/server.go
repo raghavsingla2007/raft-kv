@@ -57,6 +57,10 @@ type Config struct {
 	// of through the log (docs/PLAN.md §5.3); a request can also ask for
 	// it (KVRequest.read_index).
 	ReadIndex bool
+	// SnapshotThreshold is how many entries the node applies after its
+	// last snapshot before it takes a new one and compacts its log
+	// (docs/PLAN.md §6); 0 means never.
+	SnapshotThreshold int
 	// PeerStats, if non-nil, returns the transport's per-peer counters,
 	// for the dropped-message metrics.
 	PeerStats func() map[raft.ID]transport.PeerStats
@@ -144,6 +148,19 @@ func New(cfg Config) (*Server, error) {
 	if _, err := crand.Read(seed[:]); err != nil {
 		return nil, err
 	}
+	if cfg.SnapshotThreshold < 0 {
+		return nil, errors.New("server: SnapshotThreshold must be >= 0")
+	}
+	sm := kv.New()
+	var applied uint64
+	if rs.Snapshot != nil {
+		// The state machine starts from the snapshot; the entries after it
+		// are applied again as they commit.
+		if err := sm.Restore(rs.Snapshot.Data); err != nil {
+			return nil, fmt.Errorf("server: restore from the snapshot at %d: %w", rs.Snapshot.Index, err)
+		}
+		applied = rs.Snapshot.Index
+	}
 	rn, err := raft.NewNode(raft.Config{
 		ID: cfg.ID, Peers: cfg.Peers,
 		ElectionTicks: cfg.ElectionTicks, HeartbeatTicks: cfg.HeartbeatTicks,
@@ -154,7 +171,7 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	return &Server{
-		cfg: cfg, rn: rn, sm: kv.New(),
+		cfg: cfg, rn: rn, sm: sm, applied: applied,
 		met:     newMetrics(time.Duration(cfg.ElectionTicks)*cfg.TickInterval, cfg.PeerStats),
 		recvc:   make(chan inbound, inboxSize),
 		propc:   make(chan proposal, maxBatch),
@@ -273,6 +290,20 @@ func (s *Server) handleReady() error {
 		if len(rd.Messages) > 0 {
 			s.cfg.Send(rd.Messages)
 		}
+		if snap := rd.Snapshot; snap != nil {
+			// InstallSnapshot (§7): the state machine becomes the
+			// snapshot's; applying goes on after its index.
+			if err := s.sm.Restore(snap.Data); err != nil {
+				return fmt.Errorf("server: node %d: restore from the snapshot at %d, stopping: %w", s.cfg.ID, snap.Index, err)
+			}
+			if s.waiters.len() > 0 {
+				// Waiters at or below it never see their entry applied
+				// here (only a follower installs, and it has none).
+				s.waiters.onApply(snap.Index, 0, kv.Result{}, false)
+			}
+			s.applied = snap.Index
+			s.met.snapshotsInstalled++
+		}
 		for _, e := range rd.CommittedEntries {
 			var res kv.Result
 			normal := e.Type == raft.EntryNormal
@@ -289,7 +320,34 @@ func (s *Server) handleReady() error {
 		}
 		s.rn.Advance(rd)
 		s.met.ready(time.Since(begin))
+		if err := s.maybeCompact(); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+// maybeCompact takes a snapshot of the state machine at the applied index
+// once SnapshotThreshold entries were applied since the last one, persists
+// it (Storage.Compact: snapshot file, then the log rewritten without the
+// covered entries) and lets the node drop the covered log (docs/PLAN.md
+// §6). It runs between two Readies, so the snapshot is durable before any
+// message that refers to it. A storage error is fatal.
+func (s *Server) maybeCompact() error {
+	if s.cfg.SnapshotThreshold == 0 {
+		return nil
+	}
+	st := s.rn.Status()
+	if s.applied < st.SnapIndex+uint64(s.cfg.SnapshotThreshold) || st.Applied != s.applied {
+		return nil
+	}
+	if err := s.rn.Compact(s.applied, s.sm.Snapshot()); err != nil {
+		return fmt.Errorf("server: node %d: %w", s.cfg.ID, err)
+	}
+	if err := s.cfg.Storage.Compact(*s.rn.Snapshot()); err != nil {
+		return fmt.Errorf("server: node %d: storage failed while compacting, stopping: %w", s.cfg.ID, err)
+	}
+	s.met.snapshotsTaken++
 	return nil
 }
 

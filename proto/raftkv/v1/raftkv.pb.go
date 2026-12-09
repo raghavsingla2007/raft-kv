@@ -864,7 +864,11 @@ type StatusResponse struct {
 	LastTerm  uint64                 `protobuf:"varint,8,opt,name=last_term,json=lastTerm,proto3" json:"last_term,omitempty"`
 	// metrics cover the window since the node started or since the last
 	// StatusRequest with reset_metrics.
-	Metrics       *NodeMetrics `protobuf:"bytes,9,opt,name=metrics,proto3" json:"metrics,omitempty"`
+	Metrics *NodeMetrics `protobuf:"bytes,9,opt,name=metrics,proto3" json:"metrics,omitempty"`
+	// snapshot_index and snapshot_term are the node's newest snapshot (0:
+	// none); its log holds only the entries after it.
+	SnapshotIndex uint64 `protobuf:"varint,10,opt,name=snapshot_index,json=snapshotIndex,proto3" json:"snapshot_index,omitempty"`
+	SnapshotTerm  uint64 `protobuf:"varint,11,opt,name=snapshot_term,json=snapshotTerm,proto3" json:"snapshot_term,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -962,6 +966,20 @@ func (x *StatusResponse) GetMetrics() *NodeMetrics {
 	return nil
 }
 
+func (x *StatusResponse) GetSnapshotIndex() uint64 {
+	if x != nil {
+		return x.SnapshotIndex
+	}
+	return 0
+}
+
+func (x *StatusResponse) GetSnapshotTerm() uint64 {
+	if x != nil {
+		return x.SnapshotTerm
+	}
+	return 0
+}
+
 // NodeMetrics are a node's liveness and disk measurements over a window
 // (docs/PLAN.md §8, task 7.0c). Times in microseconds.
 type NodeMetrics struct {
@@ -988,9 +1006,14 @@ type NodeMetrics struct {
 	Campaigns     uint64   `protobuf:"varint,9,opt,name=campaigns,proto3" json:"campaigns,omitempty"`
 	CampaignTerms []uint64 `protobuf:"varint,10,rep,packed,name=campaign_terms,json=campaignTerms,proto3" json:"campaign_terms,omitempty"`
 	// drops are the messages the transport dropped, per peer and type.
-	Drops         []*PeerDrops `protobuf:"bytes,11,rep,name=drops,proto3" json:"drops,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Drops []*PeerDrops `protobuf:"bytes,11,rep,name=drops,proto3" json:"drops,omitempty"`
+	// snapshots_taken counts the snapshots this node took of its state
+	// machine (compactions), snapshots_installed those it installed from
+	// the leader (InstallSnapshot).
+	SnapshotsTaken     uint64 `protobuf:"varint,12,opt,name=snapshots_taken,json=snapshotsTaken,proto3" json:"snapshots_taken,omitempty"`
+	SnapshotsInstalled uint64 `protobuf:"varint,13,opt,name=snapshots_installed,json=snapshotsInstalled,proto3" json:"snapshots_installed,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *NodeMetrics) Reset() {
@@ -1098,6 +1121,20 @@ func (x *NodeMetrics) GetDrops() []*PeerDrops {
 		return x.Drops
 	}
 	return nil
+}
+
+func (x *NodeMetrics) GetSnapshotsTaken() uint64 {
+	if x != nil {
+		return x.SnapshotsTaken
+	}
+	return 0
+}
+
+func (x *NodeMetrics) GetSnapshotsInstalled() uint64 {
+	if x != nil {
+		return x.SnapshotsInstalled
+	}
+	return 0
 }
 
 // PeerDrops counts dropped messages of one type to one peer.
@@ -1225,7 +1262,7 @@ const file_raftkv_v1_raftkv_proto_rawDesc = "" +
 	"\x05value\x18\x03 \x01(\fR\x05value\x12\x14\n" +
 	"\x05found\x18\x04 \x01(\bR\x05found\"4\n" +
 	"\rStatusRequest\x12#\n" +
-	"\rreset_metrics\x18\x01 \x01(\bR\fresetMetrics\"\x80\x02\n" +
+	"\rreset_metrics\x18\x01 \x01(\bR\fresetMetrics\"\xcc\x02\n" +
 	"\x0eStatusResponse\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x12\n" +
 	"\x04role\x18\x02 \x01(\tR\x04role\x12\x12\n" +
@@ -1236,7 +1273,10 @@ const file_raftkv_v1_raftkv_proto_rawDesc = "" +
 	"\n" +
 	"last_index\x18\a \x01(\x04R\tlastIndex\x12\x1b\n" +
 	"\tlast_term\x18\b \x01(\x04R\blastTerm\x120\n" +
-	"\ametrics\x18\t \x01(\v2\x16.raftkv.v1.NodeMetricsR\ametrics\"\x9c\x03\n" +
+	"\ametrics\x18\t \x01(\v2\x16.raftkv.v1.NodeMetricsR\ametrics\x12%\n" +
+	"\x0esnapshot_index\x18\n" +
+	" \x01(\x04R\rsnapshotIndex\x12#\n" +
+	"\rsnapshot_term\x18\v \x01(\x04R\fsnapshotTerm\"\xf6\x03\n" +
 	"\vNodeMetrics\x12\x1b\n" +
 	"\twindow_us\x18\x01 \x01(\x04R\bwindowUs\x12\x16\n" +
 	"\x06fsyncs\x18\x02 \x01(\x04R\x06fsyncs\x12 \n" +
@@ -1253,7 +1293,9 @@ const file_raftkv_v1_raftkv_proto_rawDesc = "" +
 	"\tcampaigns\x18\t \x01(\x04R\tcampaigns\x12%\n" +
 	"\x0ecampaign_terms\x18\n" +
 	" \x03(\x04R\rcampaignTerms\x12*\n" +
-	"\x05drops\x18\v \x03(\v2\x14.raftkv.v1.PeerDropsR\x05drops\"\x8f\x01\n" +
+	"\x05drops\x18\v \x03(\v2\x14.raftkv.v1.PeerDropsR\x05drops\x12'\n" +
+	"\x0fsnapshots_taken\x18\f \x01(\x04R\x0esnapshotsTaken\x12/\n" +
+	"\x13snapshots_installed\x18\r \x01(\x04R\x12snapshotsInstalled\"\x8f\x01\n" +
 	"\tPeerDrops\x12\x12\n" +
 	"\x04peer\x18\x01 \x01(\x04R\x04peer\x12*\n" +
 	"\x04type\x18\x02 \x01(\x0e2\x16.raftkv.v1.MessageTypeR\x04type\x12\x1d\n" +

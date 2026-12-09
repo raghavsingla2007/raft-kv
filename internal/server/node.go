@@ -37,6 +37,9 @@ type NodeConfig struct {
 	RequestTimeout                time.Duration
 	// ReadIndex serves every Get by ReadIndex instead of through the log.
 	ReadIndex bool
+	// SnapshotThreshold: take a snapshot every that many applied entries
+	// (0: never; docs/PLAN.md §6).
+	SnapshotThreshold int
 	// Logf, if non-nil, receives diagnostics.
 	Logf func(format string, args ...any)
 }
@@ -98,7 +101,7 @@ func StartNode(cfg NodeConfig) (*Node, error) {
 		ID: cfg.ID, Peers: ids, Storage: wal, Send: tr.Send,
 		TickInterval: cfg.TickInterval, ElectionTicks: cfg.ElectionTicks, HeartbeatTicks: cfg.HeartbeatTicks,
 		RequestTimeout: cfg.RequestTimeout, ReadIndex: cfg.ReadIndex, Logf: cfg.Logf,
-		PeerStats: tr.AllStats,
+		PeerStats: tr.AllStats, SnapshotThreshold: cfg.SnapshotThreshold,
 	})
 	if err != nil {
 		tr.Close()

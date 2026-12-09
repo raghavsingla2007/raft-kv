@@ -32,9 +32,28 @@ import (
 // CrashKeepPrefix). A bad record anywhere else, or one followed by a valid
 // record, is corruption: Open refuses to start, because silently dropping
 // acknowledged data would break safety (P19).
+//
+// Snapshots (task 7.4, docs/PLAN.md §4.6, §6). A snapshot lives in its own
+// file snap-<index:016x>-<term:016x>.snap next to the segments:
+//
+//	"RKVSNAP1" | index u64 | term u64 | len u64 | data | crc32c u32
+//
+// written to snap.tmp, fsynced, renamed and made durable with a directory
+// fsync. A snapshot marker record (SnapshotMarker(index, term)) resets
+// the log to an empty log after that snapshot. Taking a snapshot
+// (Compact) or installing one from the leader (Save with a snapshot)
+// rewrites the log into a new segment: [marker, hard state, every entry
+// after the snapshot], written to wal.tmp, fsynced and renamed into place
+// as the next segment, so it is either complete or absent (a torn rewrite
+// would otherwise shadow the old log with a partial one). That rename is
+// the commit point; only afterwards are the older segments deleted, oldest
+// first (the sequence stays contiguous), then the older snapshot files.
+// Recovery replays every segment (a marker resets the log), loads the
+// snapshot file the last marker names (missing or damaged: corruption),
+// and finishes an interrupted compaction: it deletes the segments before
+// the last marker's, every other snapshot file and the tmp files.
 
-// Record types. TypeSnapshotMarker is reserved for snapshots (chunk 7);
-// until then a WAL that contains one refuses to open.
+// Record types. TypeSnapshotMarker resets the log after a snapshot.
 const (
 	recTypeEntry          byte = 1
 	recTypeHardState      byte = 2
@@ -51,6 +70,15 @@ const maxRecordPayload = 256 << 20
 
 // DefaultSegmentBytes is the size at which the WAL starts a new segment.
 const DefaultSegmentBytes = 64 << 20
+
+// Temporary files of a snapshot and of a rewritten segment, renamed into
+// place once complete and durable.
+const (
+	snapTmpName    = "snap.tmp"
+	segmentTmpName = "wal.tmp"
+)
+
+var snapFileMagic = [8]byte{'R', 'K', 'V', 'S', 'N', 'A', 'P', '1'}
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
@@ -83,20 +111,20 @@ type WAL struct {
 	opts WALOptions
 	fs   FS
 
-	// state is the durable state recovered by Open; Load returns a copy.
-	// It is not kept up to date by Save (the raft log holds the entries
-	// in memory already); Load is called once, before the first Save.
+	// state is the durable state: recovered by Open and kept up to date
+	// by Save and Compact (a compaction rewrites the entries after the
+	// snapshot into a new segment). Load returns a copy; it is called
+	// once, before the first Save.
 	state memState
 	saved bool
 
-	seq       uint64 // sequence number of the current segment
-	seg       File   // current segment, open for appending
-	segName   string
-	segSize   int64
-	lastIndex uint64 // last log index once everything written is applied
-	err       error  // sticky fatal error
-	closed    bool
-	torn      *TornTail
+	seq     uint64 // sequence number of the current segment
+	seg     File   // current segment, open for appending
+	segName string
+	segSize int64
+	err     error // sticky fatal error
+	closed  bool
+	torn    *TornTail
 }
 
 var _ Storage = (*WAL)(nil)
@@ -126,12 +154,32 @@ func OpenWAL(dir string, opts WALOptions) (*WAL, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A segment that starts with a snapshot marker was written whole by a
+	// compaction (renamed into place) and holds the entire state: replay
+	// starts at the last such segment. The ones before it are obsolete
+	// (an interrupted compaction may have deleted some of them already,
+	// so they may not even replay on their own) and are deleted below.
+	datas := make([][]byte, len(segs))
+	start := 0
 	for i, sg := range segs {
-		last := i == len(segs)-1
-		data, err := w.fs.ReadFile(filepath.Join(dir, sg.name))
-		if err != nil {
+		if datas[i], err = w.fs.ReadFile(filepath.Join(dir, sg.name)); err != nil {
 			return nil, err
 		}
+		if startsWithMarker(datas[i]) {
+			start = i
+		}
+	}
+	var resetSeq uint64 // the segment replay starts at, if it has a marker
+	if len(segs) > 0 {
+		if first := segs[start]; startsWithMarker(datas[start]) {
+			resetSeq = first.seq
+		} else if first.seq != 1 {
+			return nil, fmt.Errorf("%w: the first segment %s is not segment 1 and does not start with a snapshot marker (segments are missing)", ErrCorrupt, first.name)
+		}
+	}
+	for i := start; i < len(segs); i++ {
+		sg, data := segs[i], datas[i]
+		last := i == len(segs)-1
 		good, err := w.replay(sg.name, data, last)
 		if err != nil {
 			return nil, err
@@ -153,7 +201,16 @@ func OpenWAL(dir string, opts WALOptions) (*WAL, error) {
 			w.seq, w.segName, w.segSize = sg.seq, sg.name, int64(len(data))
 		}
 	}
-	w.lastIndex = w.state.lastIndex()
+	if w.state.snap.Index > 0 {
+		data, err := w.readSnapshot(w.state.snap.Index, w.state.snap.Term)
+		if err != nil {
+			return nil, err
+		}
+		w.state.snap.Data = data
+	}
+	if err := w.cleanup(resetSeq, segs); err != nil {
+		return nil, err
+	}
 	if len(segs) == 0 {
 		// A new WAL: make the directory's own entry durable too.
 		if !w.opts.NoSync {
@@ -204,6 +261,8 @@ func (w *WAL) segments() ([]segment, error) {
 		sg.name = n
 		segs = append(segs, sg)
 	}
+	// Segments before the last compaction's are deleted oldest first, so
+	// the sequence may start above 1 but never has a gap.
 	slices.SortFunc(segs, func(a, b segment) int {
 		switch {
 		case a.seq < b.seq:
@@ -214,11 +273,105 @@ func (w *WAL) segments() ([]segment, error) {
 		return 0
 	})
 	for i, sg := range segs {
-		if sg.seq != uint64(i)+1 {
+		if i > 0 && sg.seq != segs[i-1].seq+1 {
 			return nil, fmt.Errorf("%w: segment sequence has a gap before %s", ErrCorrupt, sg.name)
 		}
 	}
 	return segs, nil
+}
+
+func snapshotName(index, term uint64) string {
+	return fmt.Sprintf("snap-%016x-%016x.snap", index, term)
+}
+
+// startsWithMarker reports whether a segment's first record is a valid
+// snapshot marker (the segment a compaction wrote).
+func startsWithMarker(data []byte) bool {
+	typ, _, _, ok := decodeRecord(data)
+	return ok && typ == recTypeSnapshotMarker
+}
+
+// encodeSnapshot encodes a snapshot file.
+func encodeSnapshot(index, term uint64, data []byte) []byte {
+	b := append([]byte(nil), snapFileMagic[:]...)
+	b = binary.LittleEndian.AppendUint64(b, index)
+	b = binary.LittleEndian.AppendUint64(b, term)
+	b = binary.LittleEndian.AppendUint64(b, uint64(len(data)))
+	b = append(b, data...)
+	return binary.LittleEndian.AppendUint32(b, crc32.Checksum(b, crcTable))
+}
+
+// readSnapshot reads and checks the snapshot file of (index, term). The
+// last snapshot marker names it, so it must exist and be intact: it was
+// durable before the marker was written.
+func (w *WAL) readSnapshot(index, term uint64) ([]byte, error) {
+	name := snapshotName(index, term)
+	b, err := w.fs.ReadFile(filepath.Join(w.dir, name))
+	if err != nil {
+		return nil, fmt.Errorf("%w: the WAL's snapshot marker names %s: %v", ErrCorrupt, name, err)
+	}
+	const head = 8 + 8 + 8 + 8
+	if len(b) < head+4 || [8]byte(b[:8]) != snapFileMagic {
+		return nil, fmt.Errorf("%w: %s: not a snapshot file", ErrCorrupt, name)
+	}
+	body, sum := b[:len(b)-4], binary.LittleEndian.Uint32(b[len(b)-4:])
+	n := binary.LittleEndian.Uint64(b[24:32])
+	switch {
+	case crc32.Checksum(body, crcTable) != sum:
+		return nil, fmt.Errorf("%w: %s: CRC mismatch", ErrCorrupt, name)
+	case binary.LittleEndian.Uint64(b[8:16]) != index || binary.LittleEndian.Uint64(b[16:24]) != term:
+		return nil, fmt.Errorf("%w: %s: header names another snapshot", ErrCorrupt, name)
+	case n != uint64(len(body)-head):
+		return nil, fmt.Errorf("%w: %s: length mismatch", ErrCorrupt, name)
+	}
+	return slices.Clone(body[head:]), nil
+}
+
+// cleanup finishes an interrupted compaction and removes leftovers: the
+// segments before resetSeq (the last segment written by a compaction,
+// which holds everything after its snapshot), every snapshot file but
+// the current one, and the tmp files of an unfinished snapshot or
+// rewrite. Nothing it removes is part of the recovered state.
+func (w *WAL) cleanup(resetSeq uint64, segs []segment) error {
+	names, err := w.fs.List(w.dir)
+	if err != nil {
+		return err
+	}
+	keep := ""
+	if w.state.snap.Index > 0 {
+		keep = snapshotName(w.state.snap.Index, w.state.snap.Term)
+	}
+	var remove []string
+	for _, sg := range segs {
+		if sg.seq < resetSeq {
+			remove = append(remove, sg.name)
+		}
+	}
+	for _, n := range names {
+		switch {
+		case n == snapTmpName || n == segmentTmpName:
+			remove = append(remove, n)
+		case strings.HasPrefix(n, "snap-") && strings.HasSuffix(n, ".snap") && n != keep:
+			remove = append(remove, n)
+		}
+	}
+	if len(remove) == 0 {
+		return nil
+	}
+	for _, n := range remove {
+		if err := w.fs.Remove(filepath.Join(w.dir, n)); err != nil {
+			return err
+		}
+		if w.opts.Logf != nil {
+			w.opts.Logf("storage: WAL %s: removed %s, left by an interrupted compaction", w.dir, n)
+		}
+	}
+	if !w.opts.NoSync {
+		if err := w.fs.SyncDir(w.dir); err != nil {
+			return fmt.Errorf("%w: fsync directory %s: %v", ErrFatal, w.dir, err)
+		}
+	}
+	return nil
 }
 
 func segmentName(seq, first uint64) string {
@@ -322,7 +475,14 @@ func parseRecord(typ byte, p []byte) (record, error) {
 		}
 		return record{kind: recTruncate, truncateFrom: binary.LittleEndian.Uint64(p)}, nil
 	case recTypeSnapshotMarker:
-		return record{}, errors.New("snapshot marker records are reserved for snapshots (chunk 7)")
+		if len(p) != 16 {
+			return record{}, errors.New("bad snapshot marker record length")
+		}
+		snap := raft.Snapshot{Index: binary.LittleEndian.Uint64(p[0:8]), Term: binary.LittleEndian.Uint64(p[8:16])}
+		if snap.Index == 0 || snap.Term == 0 {
+			return record{}, fmt.Errorf("snapshot marker at (%d, t%d)", snap.Index, snap.Term)
+		}
+		return record{kind: recReset, snap: snap}, nil
 	}
 	return record{}, fmt.Errorf("unknown record type %d", typ)
 }
@@ -336,8 +496,8 @@ func checkApply(st *memState, r record) error {
 			return fmt.Errorf("entry index %d does not follow index %d", r.entry.Index, st.lastIndex())
 		}
 	case recTruncate:
-		if r.truncateFrom == 0 || r.truncateFrom > st.lastIndex() {
-			return fmt.Errorf("truncate from %d outside log [1,%d]", r.truncateFrom, st.lastIndex())
+		if r.truncateFrom <= st.snap.Index || r.truncateFrom > st.lastIndex() {
+			return fmt.Errorf("truncate from %d outside log [%d,%d]", r.truncateFrom, st.snap.Index+1, st.lastIndex())
 		}
 	}
 	return nil
@@ -355,25 +515,31 @@ func appendRecord(b []byte, typ byte, payload []byte) []byte {
 	return append(b, payload...)
 }
 
-// encodeBatch encodes the records of one Save.
-func encodeBatch(hs *raft.HardState, truncateFrom uint64, ents []raft.Entry) []byte {
-	var b []byte
-	var p []byte
-	if hs != nil {
-		p = binary.LittleEndian.AppendUint64(p[:0], hs.Term)
-		p = binary.LittleEndian.AppendUint64(p, uint64(hs.Vote))
-		b = appendRecord(b, recTypeHardState, p)
-	}
-	if truncateFrom != 0 {
-		p = binary.LittleEndian.AppendUint64(p[:0], truncateFrom)
-		b = appendRecord(b, recTypeTruncate, p)
-	}
-	for _, e := range ents {
-		p = binary.LittleEndian.AppendUint64(p[:0], e.Index)
-		p = binary.LittleEndian.AppendUint64(p, e.Term)
-		p = append(p, byte(e.Type))
-		p = append(p, e.Data...)
-		b = appendRecord(b, recTypeEntry, p)
+// encodeRecords encodes records (a snapshot record is written as a
+// marker; its data lives in the snapshot file).
+func encodeRecords(recs []record) []byte {
+	var b, p []byte
+	for _, r := range recs {
+		switch r.kind {
+		case recHardState:
+			p = binary.LittleEndian.AppendUint64(p[:0], r.hs.Term)
+			p = binary.LittleEndian.AppendUint64(p, uint64(r.hs.Vote))
+			b = appendRecord(b, recTypeHardState, p)
+		case recTruncate:
+			p = binary.LittleEndian.AppendUint64(p[:0], r.truncateFrom)
+			b = appendRecord(b, recTypeTruncate, p)
+		case recEntry:
+			e := r.entry
+			p = binary.LittleEndian.AppendUint64(p[:0], e.Index)
+			p = binary.LittleEndian.AppendUint64(p, e.Term)
+			p = append(p, byte(e.Type))
+			p = append(p, e.Data...)
+			b = appendRecord(b, recTypeEntry, p)
+		case recSnapshot, recReset:
+			p = binary.LittleEndian.AppendUint64(p[:0], r.snap.Index)
+			p = binary.LittleEndian.AppendUint64(p, r.snap.Term)
+			b = appendRecord(b, recTypeSnapshotMarker, p)
+		}
 	}
 	return b
 }
@@ -392,7 +558,13 @@ func (w *WAL) Load() (raft.RestoredState, error) {
 		e.Data = slices.Clone(e.Data)
 		ents[i] = e
 	}
-	return raft.RestoredState{HardState: w.state.hs, Entries: ents}, nil
+	rs := raft.RestoredState{HardState: w.state.hs, Entries: ents}
+	if w.state.snap.Index > 0 {
+		snap := w.state.snap
+		snap.Data = slices.Clone(snap.Data)
+		rs.Snapshot = &snap
+	}
+	return rs, nil
 }
 
 // Save appends one Ready's records with one write and one fsync, and
@@ -413,27 +585,22 @@ func (w *WAL) Save(hs *raft.HardState, truncateFrom uint64, ents []raft.Entry, s
 	if w.closed {
 		return errors.New("storage: WAL closed")
 	}
+	batch, err := validateSave(&w.state, hs, truncateFrom, ents, snap)
+	if err != nil {
+		return err
+	}
+	w.saved = true
 	if snap != nil {
-		return errors.New("storage: snapshots are not supported yet (chunk 7)")
-	}
-	if hs == nil && truncateFrom == 0 && len(ents) == 0 {
-		return errors.New("storage: empty Save (drivers must skip Readys with nothing to persist)")
-	}
-	last := w.lastIndex
-	if truncateFrom != 0 {
-		if truncateFrom > last {
-			return fmt.Errorf("storage: truncate from %d beyond last index %d", truncateFrom, last)
+		// An installed snapshot: the log after it is rewritten, so the
+		// Save is one atomic rename.
+		next := w.state.clone()
+		for _, r := range batch {
+			next.apply(r)
 		}
-		last = truncateFrom - 1
-	}
-	for _, e := range ents {
-		if e.Index != last+1 {
-			return fmt.Errorf("storage: entry index %d does not follow index %d", e.Index, last)
-		}
-		last = e.Index
+		return w.rewrite(next)
 	}
 	if w.segSize >= w.opts.SegmentBytes {
-		first := w.lastIndex + 1
+		first := w.state.lastIndex() + 1
 		if truncateFrom != 0 {
 			first = truncateFrom
 		}
@@ -441,8 +608,7 @@ func (w *WAL) Save(hs *raft.HardState, truncateFrom uint64, ents []raft.Entry, s
 			return err
 		}
 	}
-	buf := encodeBatch(hs, truncateFrom, ents)
-	w.saved = true
+	buf := encodeRecords(batch)
 	n, err := w.seg.Write(buf)
 	w.segSize += int64(n)
 	if err != nil {
@@ -456,14 +622,115 @@ func (w *WAL) Save(hs *raft.HardState, truncateFrom uint64, ents []raft.Entry, s
 			return w.fail(fmt.Errorf("fsync %s: %v", w.segName, err))
 		}
 	}
-	w.lastIndex = last
+	for _, r := range batch {
+		w.state.apply(r)
+	}
 	return nil
 }
 
-// Compact is not supported by the WAL yet (task 7.4): the real server
-// does not take snapshots until then.
+// Compact persists a snapshot the node took and drops the log it covers
+// (Storage.Compact): the snapshot file, then the log rewritten as a new
+// segment holding the entries after the snapshot, then the deletion of
+// the older segments and snapshot files.
 func (w *WAL) Compact(snap raft.Snapshot) error {
-	return errors.New("storage: WAL snapshots are not supported yet (task 7.4)")
+	if w.err != nil {
+		return w.err
+	}
+	if w.closed {
+		return errors.New("storage: WAL closed")
+	}
+	if snap.Index <= w.state.snap.Index {
+		return fmt.Errorf("storage: compact at %d: already compacted to %d", snap.Index, w.state.snap.Index)
+	}
+	if t, ok := w.state.term(snap.Index); !ok || t != snap.Term {
+		return fmt.Errorf("storage: compact at (%d, t%d): the log does not hold that entry", snap.Index, snap.Term)
+	}
+	w.saved = true
+	next := w.state.clone()
+	snap.Data = slices.Clone(snap.Data)
+	next.apply(record{kind: recSnapshot, snap: snap})
+	return w.rewrite(next)
+}
+
+// rewrite makes next the durable state: it writes next's snapshot file
+// (if it is new), then the log as a new segment [marker, hard state,
+// entries] renamed into place (the commit point), then deletes the older
+// segments and snapshot files. Every failure is fatal.
+func (w *WAL) rewrite(next memState) error {
+	if next.snap.Index != w.state.snap.Index || next.snap.Term != w.state.snap.Term {
+		if err := w.writeFileAtomically(snapTmpName, snapshotName(next.snap.Index, next.snap.Term),
+			encodeSnapshot(next.snap.Index, next.snap.Term, next.snap.Data)); err != nil {
+			return err
+		}
+	}
+	recs := make([]record, 0, 2+len(next.entries))
+	recs = append(recs, record{kind: recReset, snap: next.snap}, record{kind: recHardState, hs: next.hs})
+	for _, e := range next.entries {
+		recs = append(recs, record{kind: recEntry, entry: e})
+	}
+	buf := encodeRecords(recs)
+	seq := w.seq + 1
+	name := segmentName(seq, next.snap.Index+1)
+	if err := w.seg.Close(); err != nil {
+		return w.fail(fmt.Errorf("close %s: %v", w.segName, err))
+	}
+	w.seg = nil
+	if err := w.writeFileAtomically(segmentTmpName, name, buf); err != nil {
+		return err
+	}
+	f, err := w.fs.OpenAppend(filepath.Join(w.dir, name))
+	if err != nil {
+		return w.fail(fmt.Errorf("open %s: %v", name, err))
+	}
+	w.seq, w.seg, w.segName, w.segSize = seq, f, name, int64(len(buf))
+	w.state = next
+	// The new segment holds everything: the older ones and the older
+	// snapshots can go, oldest first.
+	segs, err := w.segments()
+	if err != nil {
+		return w.fail(err)
+	}
+	if err := w.cleanup(seq, segs); err != nil {
+		return w.fail(err)
+	}
+	return nil
+}
+
+// writeFileAtomically writes data to tmp, fsyncs it, renames it to name
+// and fsyncs the directory, so that name appears complete and durable, or
+// not at all.
+func (w *WAL) writeFileAtomically(tmp, name string, data []byte) error {
+	tmpPath := filepath.Join(w.dir, tmp)
+	f, err := w.fs.Create(tmpPath)
+	if err != nil {
+		return w.fail(fmt.Errorf("create %s: %v", tmp, err))
+	}
+	n, err := f.Write(data)
+	if err == nil && n != len(data) {
+		err = fmt.Errorf("short write (%d of %d bytes)", n, len(data))
+	}
+	if err != nil {
+		f.Close()
+		return w.fail(fmt.Errorf("write %s: %v", tmp, err))
+	}
+	if !w.opts.NoSync {
+		if err := f.Sync(); err != nil {
+			f.Close()
+			return w.fail(fmt.Errorf("fsync %s: %v", tmp, err))
+		}
+	}
+	if err := f.Close(); err != nil {
+		return w.fail(fmt.Errorf("close %s: %v", tmp, err))
+	}
+	if err := w.fs.Rename(tmpPath, filepath.Join(w.dir, name)); err != nil {
+		return w.fail(fmt.Errorf("rename %s to %s: %v", tmp, name, err))
+	}
+	if !w.opts.NoSync {
+		if err := w.fs.SyncDir(w.dir); err != nil {
+			return w.fail(fmt.Errorf("fsync directory %s: %v", w.dir, err))
+		}
+	}
+	return nil
 }
 
 // fail records a fatal error; every later call returns it.

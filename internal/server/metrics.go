@@ -37,6 +37,10 @@ type Metrics struct {
 	CampaignTerms []uint64
 	// Drops are the transport's dropped messages per peer and type.
 	Drops []PeerDrops
+	// SnapshotsTaken counts the snapshots the node took of its state
+	// machine (compactions), SnapshotsInstalled those it installed from
+	// the leader (InstallSnapshot).
+	SnapshotsTaken, SnapshotsInstalled int
 }
 
 // PeerDrops counts the dropped messages of one type to one peer.
@@ -63,6 +67,8 @@ type metrics struct {
 	lastTerm  uint64 // the term of the last campaign seen
 	dropsBase map[raft.ID]transport.PeerStats
 	peerStats func() map[raft.ID]transport.PeerStats
+
+	snapshotsTaken, snapshotsInstalled int
 }
 
 func newMetrics(longGap time.Duration, peerStats func() map[raft.ID]transport.PeerStats) *metrics {
@@ -77,6 +83,7 @@ func (m *metrics) reset(now time.Time) {
 	m.saves = m.saves[:0]
 	m.maxReady, m.maxGap, m.longGaps = 0, 0, 0
 	m.campaigns = nil
+	m.snapshotsTaken, m.snapshotsInstalled = 0, 0
 	m.dropsBase = nil
 	if m.peerStats != nil {
 		m.dropsBase = m.peerStats()
@@ -121,6 +128,7 @@ func (m *metrics) snapshot(now time.Time) Metrics {
 		Window: now.Sub(m.start), Fsyncs: len(m.saves), MaxReady: m.maxReady,
 		MaxHeartbeatGap: m.maxGap, LongHeartbeatGaps: m.longGaps,
 		Campaigns: len(m.campaigns), CampaignTerms: slices.Clone(m.campaigns),
+		SnapshotsTaken: m.snapshotsTaken, SnapshotsInstalled: m.snapshotsInstalled,
 	}
 	if len(m.saves) > 0 {
 		s := slices.Clone(m.saves)

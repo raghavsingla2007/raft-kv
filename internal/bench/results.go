@@ -27,8 +27,10 @@ type ClusterConfig struct {
 	Unsafe           bool `json:"UNSAFE,omitempty"`
 	MaxEntriesPerMsg int  `json:"max_entries_per_msg"`
 	MaxInflightMsgs  int  `json:"max_inflight_msgs"`
-	// Snapshots says whether log compaction was on; it lands in chunk 7.
-	Snapshots string `json:"snapshots"`
+	// Snapshots says how log compaction was configured (task 7.4), and
+	// SnapshotThreshold is the servers' snapshot threshold in entries.
+	Snapshots         string `json:"snapshots"`
+	SnapshotThreshold int    `json:"snapshot_threshold"`
 	// ReadMode is how the servers answer Gets: "log" or "readindex".
 	ReadMode         string `json:"read_mode"`
 	RequestTimeoutMs int64  `json:"request_timeout_ms"`
@@ -110,6 +112,10 @@ type NodeMetrics struct {
 	CampaignTerms []uint64 `json:"campaign_terms"`
 	// Drops lists the transport's dropped messages per peer and type.
 	Drops []PeerDrops `json:"drops"`
+	// SnapshotsTaken counts this server's compactions, SnapshotsInstalled
+	// the snapshots it installed from the leader.
+	SnapshotsTaken     int `json:"snapshots_taken"`
+	SnapshotsInstalled int `json:"snapshots_installed"`
 }
 
 // PeerDrops counts the dropped messages of one type to one peer:

@@ -48,6 +48,10 @@ const (
 	recTruncate
 	recEntry
 	recSnapshot
+	// recReset (the WAL's snapshot marker) resets the log to an empty log
+	// after a snapshot's (index, term); the WAL writes it at the start of
+	// the segment that a compaction or an installed snapshot rewrites.
+	recReset
 )
 
 // record is one unit of a write, the granularity at which CrashKeepPrefix
@@ -101,6 +105,9 @@ func (st *memState) apply(r record) {
 		} else {
 			st.entries = nil
 		}
+		st.snap = r.snap
+	case recReset:
+		st.entries = nil
 		st.snap = r.snap
 	}
 }
@@ -174,38 +181,41 @@ func (s *MemStorage) Save(hs *raft.HardState, truncateFrom uint64, ents []raft.E
 }
 
 // validateSave checks one Save against st (the state it applies to) and
-// returns its records. It changes nothing.
+// returns its records. It changes nothing (and copies no entries: it is
+// on the path of every write).
 func validateSave(st *memState, hs *raft.HardState, truncateFrom uint64, ents []raft.Entry, snap *raft.Snapshot) ([]record, error) {
 	if hs == nil && truncateFrom == 0 && len(ents) == 0 && snap == nil {
 		return nil, errors.New("storage: empty Save (drivers must skip Readys with nothing to persist)")
 	}
-	next := st.clone()
 	batch := make([]record, 0, 3+len(ents))
 	if hs != nil {
 		batch = append(batch, record{kind: recHardState, hs: *hs})
 	}
+	base, last := st.snap.Index, st.lastIndex()
 	if snap != nil {
 		if snap.Index == 0 || snap.Term == 0 {
 			return nil, fmt.Errorf("storage: snapshot at (%d, t%d)", snap.Index, snap.Term)
 		}
 		c := *snap
 		c.Data = slices.Clone(snap.Data)
-		r := record{kind: recSnapshot, snap: c}
-		next.apply(r)
-		batch = append(batch, r)
+		batch = append(batch, record{kind: recSnapshot, snap: c})
+		// The rule of memState.apply: the entries after the snapshot stay
+		// only if the entry at its index has its term.
+		if t, ok := st.term(snap.Index); !ok || t != snap.Term || snap.Index < base {
+			last = snap.Index
+		}
+		base = snap.Index
 	}
 	if truncateFrom != 0 {
 		switch {
-		case truncateFrom <= next.snap.Index:
-			return nil, fmt.Errorf("storage: truncate from %d inside the snapshot (index %d)", truncateFrom, next.snap.Index)
-		case truncateFrom > next.lastIndex() && snap == nil:
-			return nil, fmt.Errorf("storage: truncate from %d beyond last index %d", truncateFrom, next.lastIndex())
+		case truncateFrom <= base:
+			return nil, fmt.Errorf("storage: truncate from %d inside the snapshot (index %d)", truncateFrom, base)
+		case truncateFrom > last && snap == nil:
+			return nil, fmt.Errorf("storage: truncate from %d beyond last index %d", truncateFrom, last)
 		}
-		r := record{kind: recTruncate, truncateFrom: truncateFrom}
-		next.apply(r)
-		batch = append(batch, r)
+		batch = append(batch, record{kind: recTruncate, truncateFrom: truncateFrom})
+		last = min(last, truncateFrom-1)
 	}
-	last := next.lastIndex()
 	for _, e := range ents {
 		if e.Index != last+1 {
 			return nil, fmt.Errorf("storage: entry index %d does not follow index %d", e.Index, last)

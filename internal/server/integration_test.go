@@ -33,6 +33,8 @@ type realCluster struct {
 	// base is the configuration every node starts with (ID, Peers,
 	// Listener, DataDir and Fsync are filled in per node).
 	base NodeConfig
+	// noFsync starts the nodes without fsync (tests about memory only).
+	noFsync bool
 }
 
 func newRealCluster(t *testing.T) *realCluster {
@@ -71,7 +73,7 @@ func newRealClusterWith(t *testing.T, base NodeConfig) *realCluster {
 func (rc *realCluster) startWith(id raft.ID, lis net.Listener) {
 	rc.t.Helper()
 	cfg := rc.base
-	cfg.ID, cfg.Peers, cfg.Listener, cfg.DataDir, cfg.Fsync = id, rc.peers, lis, rc.dirs[id], true
+	cfg.ID, cfg.Peers, cfg.Listener, cfg.DataDir, cfg.Fsync = id, rc.peers, lis, rc.dirs[id], !rc.noFsync
 	n, err := StartNode(cfg)
 	if err != nil {
 		rc.t.Fatalf("start node %d: %v", id, err)
@@ -268,16 +270,20 @@ func TestRealCluster_WholeClusterRestartKeepsAcknowledgedWrites(t *testing.T) {
 // (task 6.5). This checks the real driver, transport, WAL and client, not
 // only the simulator.
 func TestRealCluster_Linearizable(t *testing.T) {
-	// Gets through the log, then by ReadIndex (task 6.5).
+	// Gets through the log, then by ReadIndex (task 6.5), then through
+	// the log with a snapshot every 20 entries, so that killed and
+	// restarted nodes catch up by InstallSnapshot over gRPC and restart
+	// from snapshot plus WAL (task 7.4).
 	for _, mode := range []struct {
 		name      string
 		readIndex bool
-	}{{"log", false}, {"readindex", true}} {
-		t.Run(mode.name, func(t *testing.T) { realClusterLinearizable(t, mode.readIndex) })
+		snapEvery int
+	}{{"log", false, 0}, {"readindex", true, 0}, {"log-snapshots", false, 20}} {
+		t.Run(mode.name, func(t *testing.T) { realClusterLinearizable(t, mode.readIndex, mode.snapEvery) })
 	}
 }
 
-func realClusterLinearizable(t *testing.T, readIndex bool) {
+func realClusterLinearizable(t *testing.T, readIndex bool, snapEvery int) {
 	const (
 		clients  = 5
 		keys     = 20
@@ -286,8 +292,24 @@ func realClusterLinearizable(t *testing.T, readIndex bool) {
 	seed := uint64(time.Now().UnixNano())
 	t.Logf("nemesis seed %d", seed)
 	rng := rand.New(rand.NewPCG(seed, seed>>1))
-	rc := newRealCluster(t)
+	rc := newRealClusterWith(t, NodeConfig{SnapshotThreshold: snapEvery})
 	rc.leader()
+	if snapEvery > 0 {
+		t.Cleanup(func() {
+			if t.Failed() {
+				return
+			}
+			var snaps uint64
+			for _, id := range rc.ids {
+				if st, ok := rc.status(id); ok {
+					snaps = max(snaps, st.SnapIndex)
+				}
+			}
+			if snaps == 0 {
+				t.Errorf("no node took a snapshot with a threshold of %d", snapEvery)
+			}
+		})
+	}
 	start := time.Now()
 	now := func() int64 { return time.Since(start).Microseconds() }
 

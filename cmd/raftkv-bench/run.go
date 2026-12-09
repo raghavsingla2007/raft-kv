@@ -70,7 +70,7 @@ type runOptions struct {
 
 func parseRunFlags(args []string, stderr io.Writer) (runOptions, error) {
 	o := runOptions{cfg: bench.ClusterConfig{
-		MaxEntriesPerMsg: 256, MaxInflightMsgs: 1, Snapshots: "not implemented (chunk 7)",
+		MaxEntriesPerMsg: 256, MaxInflightMsgs: 1, Snapshots: "on: a snapshot every snapshot_threshold applied entries, the log before it compacted",
 		Transport: "gRPC client stream per peer", WAL: "file WAL, one write and one fsync per Ready",
 	}}
 	var servers, pids string
@@ -100,6 +100,7 @@ func parseRunFlags(args []string, stderr io.Writer) (runOptions, error) {
 	fs.IntVar(&o.cfg.HeartbeatTicks, "heartbeat-ticks", 1, "the servers' heartbeat ticks")
 	fs.DurationVar(&o.reqTimeout, "request-timeout", 2*time.Second, "the servers' request timeout")
 	fs.StringVar(&o.cfg.ReadMode, "read-mode", "log", "the servers' read mode")
+	fs.IntVar(&o.cfg.SnapshotThreshold, "snapshot-threshold", 10_000, "the servers' snapshot threshold in applied entries (docs/PLAN.md §6)")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
@@ -248,6 +249,7 @@ func runBenchmark(ctx context.Context, o runOptions, readNoise func() bench.Nois
 		cl, err := bench.StartCluster(bench.ClusterSpec{
 			Bin: o.clusterBin, Nodes: o.nodes, Dir: dir, Fsync: o.cfg.Fsync, TickMs: o.cfg.TickMs,
 			ElectionTicks: o.cfg.ElectionTicks, HeartbeatTicks: o.cfg.HeartbeatTicks, RequestTimeout: o.reqTimeout,
+			SnapshotThreshold: o.cfg.SnapshotThreshold,
 		})
 		if err != nil {
 			return nil, err

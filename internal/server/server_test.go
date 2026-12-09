@@ -179,8 +179,36 @@ type recordingStorage struct {
 	saves int
 	empty int // Saves with nothing to persist (must stay 0)
 	hs    raft.HardState
-	terms []uint64 // terms[i] is the durable term of entry i+1
+	base  uint64   // the durable snapshot's index (0: none)
+	bterm uint64   // its term
+	terms []uint64 // terms[i] is the durable term of entry base+1+i
 	fail  error    // if set, Save returns it
+}
+
+// rebase moves the mirror onto snapshot (index, term) with the storage
+// rule (Fig. 13): the entries after it stay only if the entry there has
+// its term.
+func (r *recordingStorage) rebase(index, term uint64) {
+	if t, ok := r.termAt(index); ok && t == term && index >= r.base {
+		r.terms = append([]uint64(nil), r.terms[index-r.base:]...)
+	} else {
+		r.terms = nil
+	}
+	r.base, r.bterm = index, term
+}
+
+// termAt returns the durable term at index i; an index inside the
+// snapshot is covered (ok, term unknown).
+func (r *recordingStorage) termAt(i uint64) (uint64, bool) {
+	switch {
+	case i == r.base:
+		return r.bterm, true
+	case i < r.base:
+		return 0, true
+	case i > r.base+uint64(len(r.terms)):
+		return 0, false
+	}
+	return r.terms[i-r.base-1], true
 }
 
 func (r *recordingStorage) Load() (raft.RestoredState, error) {
@@ -188,6 +216,9 @@ func (r *recordingStorage) Load() (raft.RestoredState, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.hs = rs.HardState
+	if rs.Snapshot != nil {
+		r.base, r.bterm = rs.Snapshot.Index, rs.Snapshot.Term
+	}
 	for _, e := range rs.Entries {
 		r.terms = append(r.terms, e.Term)
 	}
@@ -210,8 +241,11 @@ func (r *recordingStorage) Save(hs *raft.HardState, trunc uint64, ents []raft.En
 	if hs != nil {
 		r.hs = *hs
 	}
-	if trunc != 0 {
-		r.terms = r.terms[:trunc-1]
+	if snap != nil {
+		r.rebase(snap.Index, snap.Term)
+	}
+	if trunc != 0 && trunc <= r.base+uint64(len(r.terms)) {
+		r.terms = r.terms[:trunc-1-r.base]
 	}
 	for _, e := range ents {
 		r.terms = append(r.terms, e.Term)
@@ -219,9 +253,16 @@ func (r *recordingStorage) Save(hs *raft.HardState, trunc uint64, ents []raft.En
 	return nil
 }
 
-// Compact passes a snapshot through to the inner storage (the server
-// takes no snapshots before task 7.4).
-func (r *recordingStorage) Compact(snap raft.Snapshot) error { return r.inner.Compact(snap) }
+// Compact persists a snapshot the node took and moves the mirror onto it.
+func (r *recordingStorage) Compact(snap raft.Snapshot) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.inner.Compact(snap); err != nil {
+		return err
+	}
+	r.rebase(snap.Index, snap.Term)
+	return nil
+}
 
 // checkSendable checks m against the durable state (docs/PLAN.md §4.5
 // persistence ordering): the durable term covers m.Term; a vote request or
@@ -236,15 +277,7 @@ func (r *recordingStorage) checkSendable(m raft.Message) error {
 	if r.hs.Term > m.Term {
 		return nil
 	}
-	termAt := func(i uint64) (uint64, bool) {
-		if i == 0 {
-			return 0, true
-		}
-		if i > uint64(len(r.terms)) {
-			return 0, false
-		}
-		return r.terms[i-1], true
-	}
+	termAt := r.termAt
 	switch {
 	case m.Type == raft.MsgVote && r.hs.Vote != m.From:
 		return fmt.Errorf("sent MsgVote without a durable self-vote")
@@ -256,9 +289,13 @@ func (r *recordingStorage) checkSendable(m raft.Message) error {
 				return fmt.Errorf("sent entry (%d, t%d) that is not durable", e.Index, e.Term)
 			}
 		}
-	case m.Type == raft.MsgAppResp && m.Success:
+	case m.Type == raft.MsgAppResp && m.Success, m.Type == raft.MsgSnapResp:
 		if _, ok := termAt(m.MatchIndex); !ok {
-			return fmt.Errorf("acknowledged index %d with %d durable entries", m.MatchIndex, len(r.terms))
+			return fmt.Errorf("acknowledged index %d with durable entries up to %d", m.MatchIndex, r.base+uint64(len(r.terms)))
+		}
+	case m.Type == raft.MsgSnap:
+		if t, ok := termAt(m.Snapshot.Index); !ok || (m.Snapshot.Index == r.base && t != m.Snapshot.Term) {
+			return fmt.Errorf("sent the snapshot at (%d, t%d), which is not durable", m.Snapshot.Index, m.Snapshot.Term)
 		}
 	}
 	return nil

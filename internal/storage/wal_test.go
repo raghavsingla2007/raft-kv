@@ -295,16 +295,34 @@ func TestWAL_TornRecordWithValidRecordAfterItIsCorruption(t *testing.T) {
 	}
 }
 
-// TestWAL_ReservedAndInvalidRecords: a SnapshotMarker record (reserved
-// until chunk 7) and records with a valid CRC that do not continue the log
-// make OpenWAL refuse to start.
+// encodeBatch encodes one Save's records (hard state, truncation,
+// entries), for tests that build segments by hand.
+func encodeBatch(h *raft.HardState, trunc uint64, es []raft.Entry) []byte {
+	var recs []record
+	if h != nil {
+		recs = append(recs, record{kind: recHardState, hs: *h})
+	}
+	if trunc != 0 {
+		recs = append(recs, record{kind: recTruncate, truncateFrom: trunc})
+	}
+	for _, e := range es {
+		recs = append(recs, record{kind: recEntry, entry: e})
+	}
+	return encodeRecords(recs)
+}
+
+// TestWAL_ReservedAndInvalidRecords: a SnapshotMarker record at index 0 or
+// naming a snapshot file that does not exist, and records with a valid CRC
+// that do not continue the log, make OpenWAL refuse to start.
 func TestWAL_ReservedAndInvalidRecords(t *testing.T) {
 	marker := appendRecord(nil, recTypeSnapshotMarker, make([]byte, 16))
 	tests := []struct {
 		name string
 		data []byte
 	}{
-		{"snapshot marker", append(encodeBatch(hs(1, 1), 0, ents(1, 1, 1)), marker...)},
+		{"snapshot marker at index 0", append(encodeBatch(hs(1, 1), 0, ents(1, 1, 1)), marker...)},
+		{"snapshot marker without its snapshot file", append(encodeBatch(hs(1, 1), 0, ents(1, 1, 1)),
+			appendRecord(nil, recTypeSnapshotMarker, []byte{5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0})...)},
 		{"entry gap", append(encodeBatch(hs(1, 1), 0, ents(1, 1, 1)), encodeBatch(nil, 0, ents(1, 3, 3))...)},
 		{"truncate beyond the log", append(encodeBatch(hs(1, 1), 0, ents(1, 1, 1)), appendRecord(nil, recTypeTruncate, []byte{5, 0, 0, 0, 0, 0, 0, 0})...)},
 		{"bad hard state length", append(appendRecord(nil, recTypeHardState, []byte{1}), encodeBatch(hs(1, 1), 0, nil)...)},

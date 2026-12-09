@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"slices"
@@ -70,6 +71,11 @@ type Config struct {
 	BackoffMin, BackoffMax time.Duration
 	// MaxBatchBytes bounds one batch on the wire.
 	MaxBatchBytes int
+	// MaxMessageBytes bounds one message: a message whose encoding is
+	// larger, which only a MsgSnap can be (the whole snapshot travels in
+	// one message, docs/PLAN.md §6), is dropped with a clear error, since
+	// gRPC would refuse it. 0 means MaxMessageBytes; tests lower it.
+	MaxMessageBytes int
 	// Logf, if non-nil, receives connection errors.
 	Logf func(format string, args ...any)
 }
@@ -84,6 +90,9 @@ type PeerStats struct {
 	// Failures counts failed stream opens and sends (each followed by a
 	// backoff and a reconnect).
 	Failures uint64
+	// TooLarge counts messages above the message size limit (snapshots
+	// too large to send; included in Dropped).
+	TooLarge uint64
 	// DroppedByType splits Dropped by message type and reason.
 	DroppedByType []TypeDrops
 }
@@ -119,7 +128,7 @@ type peer struct {
 	id    raft.ID
 	addr  string
 	queue chan raft.Message
-	stats struct{ sent, dropped, failures atomic.Uint64 }
+	stats struct{ sent, dropped, failures, tooLarge atomic.Uint64 }
 	// queueFull and streamFailed count drops by message type.
 	queueFull, streamFailed [numTypes]atomic.Uint64
 }
@@ -155,6 +164,9 @@ func New(cfg Config) (*Transport, error) {
 	}
 	if cfg.MaxBatchBytes <= 0 {
 		cfg.MaxBatchBytes = DefaultMaxBatchBytes
+	}
+	if cfg.MaxMessageBytes <= 0 || cfg.MaxMessageBytes > MaxMessageBytes {
+		cfg.MaxMessageBytes = MaxMessageBytes
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	t := &Transport{cfg: cfg, peers: make(map[raft.ID]*peer), ctx: ctx, stop: stop}
@@ -201,7 +213,7 @@ func (t *Transport) Stats(id raft.ID) PeerStats {
 	if !ok {
 		return PeerStats{}
 	}
-	st := PeerStats{Sent: p.stats.sent.Load(), Dropped: p.stats.dropped.Load(), Failures: p.stats.failures.Load()}
+	st := PeerStats{Sent: p.stats.sent.Load(), Dropped: p.stats.dropped.Load(), Failures: p.stats.failures.Load(), TooLarge: p.stats.tooLarge.Load()}
 	for t := range numTypes {
 		if f, sf := p.queueFull[t].Load(), p.streamFailed[t].Load(); f+sf > 0 {
 			st.DroppedByType = append(st.DroppedByType, TypeDrops{Type: raft.MessageType(t), QueueFull: f, StreamFailed: sf})
@@ -361,6 +373,19 @@ func (t *Transport) batch(pending []raft.Message, p *peer) (*pb.MessageBatch, []
 			return
 		}
 		sz := proto.Size(pm)
+		if sz > t.cfg.MaxMessageBytes {
+			// gRPC would refuse it (and end the stream). Chunked
+			// InstallSnapshot is future work (docs/PLAN.md §17).
+			p.drop(m, false)
+			p.stats.tooLarge.Add(1)
+			what := m.Type.String()
+			if m.Snapshot != nil {
+				what = fmt.Sprintf("the snapshot at index %d", m.Snapshot.Index)
+			}
+			t.logf("transport: dropping %s to %d: %d bytes encoded, above the %d-byte gRPC message limit; a follower that needs it cannot catch up (snapshots are sent in one message; chunking is future work)",
+				what, p.id, sz, t.cfg.MaxMessageBytes)
+			return
+		}
 		if len(b.Messages) > 0 && size+sz > t.cfg.MaxBatchBytes {
 			rest = append(rest, m)
 			return

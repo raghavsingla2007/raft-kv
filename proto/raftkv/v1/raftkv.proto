@@ -156,6 +156,10 @@ message StatusResponse {
   // metrics cover the window since the node started or since the last
   // StatusRequest with reset_metrics.
   NodeMetrics metrics = 9;
+  // snapshot_index and snapshot_term are the node's newest snapshot (0:
+  // none); its log holds only the entries after it.
+  uint64 snapshot_index = 10;
+  uint64 snapshot_term = 11;
 }
 
 // NodeMetrics are a node's liveness and disk measurements over a window
@@ -184,6 +188,11 @@ message NodeMetrics {
   repeated uint64 campaign_terms = 10;
   // drops are the messages the transport dropped, per peer and type.
   repeated PeerDrops drops = 11;
+  // snapshots_taken counts the snapshots this node took of its state
+  // machine (compactions), snapshots_installed those it installed from
+  // the leader (InstallSnapshot).
+  uint64 snapshots_taken = 12;
+  uint64 snapshots_installed = 13;
 }
 
 // PeerDrops counts dropped messages of one type to one peer.

@@ -26,6 +26,10 @@ import (
 	"github.com/raghavsingla2007/raft-kv/internal/server"
 )
 
+// DefaultSnapshotThreshold is the default -snapshot-threshold: a snapshot
+// every 10,000 applied entries (docs/PLAN.md §6).
+const DefaultSnapshotThreshold = 10_000
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stderr))
 }
@@ -43,6 +47,7 @@ type options struct {
 	requestTimeout time.Duration
 	readMode       string
 	parentFD       int
+	snapshotEvery  int
 }
 
 func parseFlags(args []string, stderr io.Writer) (options, error) {
@@ -60,6 +65,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs.BoolVar(&o.fsync, "fsync", true, "fsync the WAL before acknowledging; false is UNSAFE (acknowledged writes can be lost in a power failure), for benchmarks only")
 	fs.DurationVar(&o.requestTimeout, "request-timeout", server.DefaultRequestTimeout, "server-side deadline of a client request")
 	fs.StringVar(&o.readMode, "read-mode", "log", "how Gets are served: log (proposed through the Raft log) or readindex (ReadIndex, no log write); a client can ask for readindex per request")
+	fs.IntVar(&o.snapshotEvery, "snapshot-threshold", DefaultSnapshotThreshold, "take a snapshot and compact the log every that many applied entries (0: never)")
 	fs.IntVar(&o.parentFD, "parent-fd", -1, "for test and benchmark harnesses: shut down when this inherited file descriptor (the read end of a pipe the parent keeps open) reaches EOF, i.e. when the parent process dies")
 	if err := fs.Parse(args); err != nil {
 		return o, err
@@ -84,6 +90,8 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 		return o, errors.New("need -heartbeat-ticks >= 1 and -election-ticks > -heartbeat-ticks")
 	case o.requestTimeout <= 0:
 		return o, errors.New("-request-timeout must be positive")
+	case o.snapshotEvery < 0:
+		return o, errors.New("-snapshot-threshold must be >= 0")
 	case o.readMode != "log" && o.readMode != "readindex":
 		return o, fmt.Errorf("-read-mode must be log or readindex, not %q", o.readMode)
 	}
@@ -138,6 +146,7 @@ func run(args []string, stderr io.Writer) int {
 		TickInterval:  time.Duration(o.tickMs) * time.Millisecond,
 		ElectionTicks: o.electionTicks, HeartbeatTicks: o.heartbeatTicks,
 		RequestTimeout: o.requestTimeout, ReadIndex: o.readMode == "readindex", Logf: logf,
+		SnapshotThreshold: o.snapshotEvery,
 	})
 	if err != nil {
 		log.Error("start failed", "err", err)
@@ -145,7 +154,7 @@ func run(args []string, stderr io.Writer) int {
 	}
 	log.Info("started", "addr", n.Addr(), "peers", len(o.peers), "data_dir", o.dataDir,
 		"tick_ms", o.tickMs, "election_ticks", o.electionTicks, "heartbeat_ticks", o.heartbeatTicks, "fsync", o.fsync,
-		"read_mode", o.readMode)
+		"read_mode", o.readMode, "snapshot_threshold", o.snapshotEvery)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()

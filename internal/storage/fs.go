@@ -24,8 +24,13 @@ type FS interface {
 	// Truncate cuts a file to size bytes.
 	Truncate(path string, size int64) error
 	// SyncDir makes the directory entries of dir durable (needed after a
-	// file is created, so that the file itself survives a power loss).
+	// file is created, renamed or removed, so that the change survives a
+	// power loss).
 	SyncDir(dir string) error
+	// Rename atomically replaces newPath with oldPath.
+	Rename(oldPath, newPath string) error
+	// Remove deletes a file.
+	Remove(path string) error
 }
 
 // File is an open file that is only appended to.
@@ -77,6 +82,12 @@ func (OSFS) OpenAppend(path string) (File, error) {
 
 // Truncate implements FS.
 func (OSFS) Truncate(path string, size int64) error { return os.Truncate(path, size) }
+
+// Rename implements FS.
+func (OSFS) Rename(oldPath, newPath string) error { return os.Rename(oldPath, newPath) }
+
+// Remove implements FS.
+func (OSFS) Remove(path string) error { return os.Remove(path) }
 
 // SyncDir implements FS. On darwin, File.Sync issues F_FULLFSYNC.
 func (OSFS) SyncDir(dir string) error {

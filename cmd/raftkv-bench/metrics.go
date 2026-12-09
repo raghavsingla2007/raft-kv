@@ -21,7 +21,8 @@ func nodeMetrics(m *pb.NodeMetrics) bench.NodeMetrics {
 		MaxReadyMs:        ms(m.GetMaxReadyUs()),
 		MaxHeartbeatGapMs: ms(m.GetMaxHeartbeatGapUs()), LongHeartbeatGaps: int(m.GetLongHeartbeatGaps()),
 		Campaigns: int(m.GetCampaigns()), CampaignTerms: slices.Clone(m.GetCampaignTerms()),
-		Drops: []bench.PeerDrops{},
+		Drops:          []bench.PeerDrops{},
+		SnapshotsTaken: int(m.GetSnapshotsTaken()), SnapshotsInstalled: int(m.GetSnapshotsInstalled()),
 	}
 	if out.CampaignTerms == nil {
 		out.CampaignTerms = []uint64{}
@@ -51,8 +52,8 @@ func printMetrics(w io.Writer, indent string, ms map[string]bench.NodeMetrics) {
 		for _, d := range m.Drops {
 			drops = append(drops, fmt.Sprintf("%s->%d full %d failed %d", d.Type, d.Peer, d.QueueFull, d.StreamFailed))
 		}
-		fmt.Fprintf(w, "%snode %s: campaigns %d %v, max heartbeat gap %.1f ms (%d long), fsync p50/p99/max %.1f/%.1f/%.1f ms (%d), max Ready %.1f ms, drops [%s]\n",
+		fmt.Fprintf(w, "%snode %s: campaigns %d %v, max heartbeat gap %.1f ms (%d long), fsync p50/p99/max %.1f/%.1f/%.1f ms (%d), max Ready %.1f ms, snapshots taken %d installed %d, drops [%s]\n",
 			indent, id, m.Campaigns, m.CampaignTerms, m.MaxHeartbeatGapMs, m.LongHeartbeatGaps,
-			m.FsyncMs["p50"], m.FsyncMs["p99"], m.FsyncMs["max"], m.Fsyncs, m.MaxReadyMs, strings.Join(drops, ", "))
+			m.FsyncMs["p50"], m.FsyncMs["p99"], m.FsyncMs["max"], m.Fsyncs, m.MaxReadyMs, m.SnapshotsTaken, m.SnapshotsInstalled, strings.Join(drops, ", "))
 	}
 }

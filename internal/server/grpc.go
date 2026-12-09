@@ -76,6 +76,7 @@ func (k *KVService) Status(ctx context.Context, req *pb.StatusRequest) (*pb.Stat
 	return &pb.StatusResponse{
 		Id: uint64(st.ID), Role: st.Role.String(), Term: st.Term, Leader: uint64(st.Lead),
 		Commit: st.Commit, Applied: st.AppliedIndex, LastIndex: st.LastIndex, LastTerm: st.LastTerm,
+		SnapshotIndex: st.SnapIndex, SnapshotTerm: st.SnapTerm,
 		Metrics: metricsProto(st.Metrics),
 	}, nil
 }
@@ -88,6 +89,7 @@ func metricsProto(m Metrics) *pb.NodeMetrics {
 		FsyncP50Us: us(m.FsyncP50), FsyncP99Us: us(m.FsyncP99), FsyncMaxUs: us(m.FsyncMax),
 		MaxReadyUs: us(m.MaxReady), MaxHeartbeatGapUs: us(m.MaxHeartbeatGap), LongHeartbeatGaps: uint64(m.LongHeartbeatGaps),
 		Campaigns: uint64(m.Campaigns), CampaignTerms: m.CampaignTerms,
+		SnapshotsTaken: uint64(m.SnapshotsTaken), SnapshotsInstalled: uint64(m.SnapshotsInstalled),
 	}
 	for _, d := range m.Drops {
 		out.Drops = append(out.Drops, &pb.PeerDrops{Peer: uint64(d.Peer), Type: pb.MessageType(d.Type), QueueFull: d.QueueFull, StreamFailed: d.StreamFailed})

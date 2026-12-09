@@ -38,6 +38,9 @@ type ClusterSpec struct {
 	ElectionTicks  int
 	HeartbeatTicks int
 	RequestTimeout time.Duration
+	// SnapshotThreshold, if positive, is passed as -snapshot-threshold
+	// (otherwise the server's default applies).
+	SnapshotThreshold int
 	// ExtraArgs are appended to every server's command line.
 	ExtraArgs []string
 }
@@ -132,6 +135,9 @@ func (c *Cluster) Args(id int) []string {
 	}
 	if s.RequestTimeout > 0 {
 		args = append(args, "-request-timeout", s.RequestTimeout.String())
+	}
+	if s.SnapshotThreshold > 0 {
+		args = append(args, "-snapshot-threshold", strconv.Itoa(s.SnapshotThreshold))
 	}
 	return append(args, s.ExtraArgs...)
 }

@@ -25,13 +25,22 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 )
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	// SIGINT or SIGTERM cancel the run: it stops measuring, stops the
+	// servers it started and removes its temporary data directory (every
+	// exit path runs the same deferred cleanup), then exits 1.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	code := runCtx(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
 }
 
 const usage = `usage: raftkv-bench <command> [flags]
@@ -44,15 +53,20 @@ Run "raftkv-bench <command> -h" for the command's flags.
 `
 
 func run(args []string, stdout, stderr io.Writer) int {
+	return runCtx(context.Background(), args, stdout, stderr)
+}
+
+// runCtx runs one command until it ends or ctx is cancelled.
+func runCtx(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
 	switch args[0] {
 	case "run":
-		return cmdRun(args[1:], stdout, stderr)
+		return cmdRun(ctx, args[1:], stdout, stderr)
 	case "failover":
-		return cmdFailover(args[1:], stdout, stderr)
+		return cmdFailover(ctx, args[1:], stdout, stderr)
 	case "-h", "-help", "--help", "help":
 		fmt.Fprint(stdout, usage)
 		return 0

@@ -42,6 +42,7 @@ type options struct {
 	fsync          bool
 	requestTimeout time.Duration
 	readMode       string
+	parentFD       int
 }
 
 func parseFlags(args []string, stderr io.Writer) (options, error) {
@@ -59,6 +60,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs.BoolVar(&o.fsync, "fsync", true, "fsync the WAL before acknowledging; false is UNSAFE (acknowledged writes can be lost in a power failure), for benchmarks only")
 	fs.DurationVar(&o.requestTimeout, "request-timeout", server.DefaultRequestTimeout, "server-side deadline of a client request")
 	fs.StringVar(&o.readMode, "read-mode", "log", "how Gets are served: log (proposed through the Raft log) or readindex (ReadIndex, no log write); a client can ask for readindex per request")
+	fs.IntVar(&o.parentFD, "parent-fd", -1, "for test and benchmark harnesses: shut down when this inherited file descriptor (the read end of a pipe the parent keeps open) reaches EOF, i.e. when the parent process dies")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
@@ -86,6 +88,18 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 		return o, fmt.Errorf("-read-mode must be log or readindex, not %q", o.readMode)
 	}
 	return o, nil
+}
+
+// watchParent closes orphaned once f, the read end of a pipe whose write
+// end only the parent holds, returns EOF (or any error): the parent died.
+func watchParent(f *os.File, orphaned chan<- struct{}) {
+	var b [1]byte
+	for {
+		if _, err := f.Read(b[:]); err != nil {
+			close(orphaned)
+			return
+		}
+	}
 }
 
 // parsePeers parses "1=host:port,2=host:port".
@@ -135,7 +149,17 @@ func run(args []string, stderr io.Writer) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	orphaned := make(chan struct{})
+	if o.parentFD >= 0 {
+		go watchParent(os.NewFile(uintptr(o.parentFD), "parent-pipe"), orphaned)
+	}
 	select {
+	case <-orphaned:
+		log.Warn("the parent process exited (parent pipe closed); shutting down")
+		if err := n.Stop(); err != nil {
+			log.Error("shutdown", "err", err)
+		}
+		return 1
 	case <-ctx.Done():
 		log.Info("shutting down")
 		if err := n.Stop(); err != nil {

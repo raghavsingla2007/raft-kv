@@ -179,14 +179,18 @@ func parsePIDs(s string) (map[string]int, error) {
 	return out, nil
 }
 
-func cmdRun(args []string, stdout, stderr io.Writer) int {
+func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	o, err := parseRunFlags(args, stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, "raftkv-bench run:", err)
 		return 2
 	}
 	start := time.Now()
-	res, err := runBenchmark(context.Background(), o, bench.ReadNoise, stdout)
+	res, err := runBenchmark(ctx, o, bench.ReadNoise, stdout)
+	if ctx.Err() != nil {
+		// Whatever failed, the run was cut short by SIGINT or SIGTERM.
+		err = fmt.Errorf("interrupted (%v); results not written", errors.Join(ctx.Err(), err))
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, "raftkv-bench run:", err)
 		return 1
@@ -232,7 +236,7 @@ func runBenchmark(ctx context.Context, o runOptions, readNoise func() bench.Nois
 
 	pids := func() map[string]int { return o.pids }
 	if o.clusterBin != "" {
-		dir := o.dataDir
+		dir := o.dataDir // created by StartCluster if missing
 		if dir == "" {
 			tmp, err := os.MkdirTemp("", "raftkv-bench-")
 			if err != nil {
@@ -270,7 +274,7 @@ func runBenchmark(ctx context.Context, o runOptions, readNoise func() bench.Nois
 		}
 	}
 	var reps []bench.RepResult
-	for rep := 1; rep <= o.reps; rep++ {
+	for rep := 1; rep <= o.reps && ctx.Err() == nil; rep++ {
 		fmt.Fprintf(log, "rep %d of %d: %v warmup, %v measurement\n", rep, o.reps, o.warmup, o.duration)
 		r := b.rep(ctx, rep)
 		fmt.Fprintf(log, "rep %d: %.0f ops/s, p50 %.0f us, p99 %.0f us, %d errors, %d elections\n",
@@ -296,7 +300,10 @@ func preflight(ctx context.Context, settle time.Duration, cores int, readNoise f
 	n := readNoise()
 	for n.Load1 > limit && time.Since(start) < settle && ctx.Err() == nil {
 		fmt.Fprintf(log, "preflight: 1-minute load average %.2f > %.1f, waiting\n", n.Load1, limit)
-		time.Sleep(5 * time.Second)
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+		}
 		n = readNoise()
 	}
 	return n, time.Since(start).Seconds()
@@ -465,7 +472,10 @@ func (b *bencher) rep(ctx context.Context, rep int) bench.RepResult {
 	stateDone := make(chan struct{})
 	go func() {
 		defer close(stateDone)
-		time.Sleep(time.Until(winStart))
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Until(winStart)):
+		}
 		termStart, leaderStart, _ = b.clusterState(ctx, true)
 	}()
 
@@ -478,7 +488,7 @@ func (b *bencher) rep(ctx context.Context, rep int) bench.RepResult {
 			st := &stats[w]
 			rng := rand.New(rand.NewPCG(uint64(rep), uint64(w)))
 			getPct := workloads[b.o.workload]
-			for time.Now().Before(winEnd) {
+			for time.Now().Before(winEnd) && ctx.Err() == nil {
 				op := clientsm.Op{Key: b.key(rng.IntN(b.o.keys))}
 				if rng.IntN(100) < getPct {
 					op.Kind = clientsm.Get

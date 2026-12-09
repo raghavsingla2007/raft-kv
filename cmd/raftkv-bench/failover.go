@@ -139,14 +139,18 @@ type failoverResult struct {
 	WallS         float64                      `json:"wall_s"`
 }
 
-func cmdFailover(args []string, stdout, stderr io.Writer) int {
+func cmdFailover(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	o, err := parseFailoverFlags(args, stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, "raftkv-bench failover:", err)
 		return 2
 	}
 	start := time.Now()
-	res, err := runFailover(context.Background(), o, stdout)
+	res, err := runFailover(ctx, o, stdout)
+	if ctx.Err() != nil {
+		// Whatever failed, the run was cut short by SIGINT or SIGTERM.
+		err = fmt.Errorf("interrupted (%v); results not written", errors.Join(ctx.Err(), err))
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, "raftkv-bench failover:", err)
 		return 1
@@ -232,7 +236,7 @@ func runFailover(ctx context.Context, o failoverOptions, log io.Writer) (*failov
 		res.NoisyReasons = []string{}
 	}
 
-	dir := o.dataDir
+	dir := o.dataDir // created by StartCluster if missing
 	if dir == "" {
 		tmp, err := os.MkdirTemp("", "raftkv-failover-")
 		if err != nil {
@@ -291,7 +295,7 @@ func runFailover(ctx context.Context, o failoverOptions, log io.Writer) (*failov
 	time.Sleep(500 * time.Millisecond)
 
 	var el, fo []float64
-	for trial := 1; trial <= o.trials; trial++ {
+	for trial := 1; trial <= o.trials && ctx.Err() == nil; trial++ {
 		s := failoverTrial(ctx, o, cl, status, servers, w, trial)
 		fmt.Fprintf(log, "trial %d: killed %d (term %d), leader of term %d after %.1f ms, first write after %.1f ms, %d election(s)%s\n",
 			trial, s.Killed, s.TermBefore, s.TermAfter, s.ElectionMs, s.FailoverMs, s.Elections, errSuffix(s.Error))
@@ -403,7 +407,7 @@ func failoverTrial(ctx context.Context, o failoverOptions, cl *bench.Cluster, st
 		s.Elections = int(t1.term - term)
 	}
 	deadline := t0.Add(o.timeout)
-	for time.Now().Before(deadline) {
+	for time.Now().Before(deadline) && ctx.Err() == nil {
 		if t2, ok := w.firstAfter(t0, lead); ok {
 			s.FailoverMs = ms(t2.Sub(t0))
 			break
@@ -473,7 +477,7 @@ func findLeader(ctx context.Context, status *client.Client, servers map[clientsm
 // and leader, and every one has applied the leader's commit index.
 func waitHealthy(ctx context.Context, status *client.Client, servers map[clientsm.ServerID]string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+	for time.Now().Before(deadline) && ctx.Err() == nil {
 		if healthy(ctx, status, servers) {
 			return nil
 		}

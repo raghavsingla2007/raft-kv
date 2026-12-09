@@ -17,7 +17,14 @@ import (
 
 // ClusterSpec describes a localhost cluster of raftkv-server processes
 // (docs/PLAN.md §8): one process per node, each with its WAL in its own
-// directory under Dir.
+// directory under Dir (created if missing).
+//
+// No server outlives the process that started it: each runs in its own
+// process group, and Stop and Kill signal the whole group; and each gets
+// the read end of a pipe whose write end only this process holds
+// (raftkv-server -parent-fd), so when this process dies for any reason,
+// even SIGKILL or a panic in another goroutine, the pipe reaches EOF and
+// every server shuts down by itself.
 type ClusterSpec struct {
 	// Bin is the raftkv-server binary.
 	Bin string
@@ -42,6 +49,10 @@ type Cluster struct {
 	ids   []int
 	addrs map[int]string
 
+	// parentR and parentW are the parent-death pipe: every server gets
+	// parentR; parentW stays open until Stop.
+	parentR, parentW *os.File
+
 	mu    sync.Mutex
 	procs map[int]*exec.Cmd
 	done  map[int]chan struct{} // closed when the process has exited
@@ -53,7 +64,14 @@ func StartCluster(spec ClusterSpec) (*Cluster, error) {
 	if spec.Bin == "" || spec.Nodes < 1 || spec.Dir == "" {
 		return nil, errors.New("bench: cluster needs Bin, Nodes >= 1 and Dir")
 	}
-	c := &Cluster{spec: spec, addrs: map[int]string{}, procs: map[int]*exec.Cmd{}, done: map[int]chan struct{}{}}
+	if err := os.MkdirAll(spec.Dir, 0o755); err != nil {
+		return nil, err
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	c := &Cluster{spec: spec, addrs: map[int]string{}, procs: map[int]*exec.Cmd{}, done: map[int]chan struct{}{}, parentR: pr, parentW: pw}
 	// Reserve every port first, then release them all just before the
 	// servers start: a port is free again for at most a few milliseconds.
 	var lis []net.Listener
@@ -63,6 +81,8 @@ func StartCluster(spec ClusterSpec) (*Cluster, error) {
 			for _, l := range lis {
 				l.Close()
 			}
+			pr.Close()
+			pw.Close()
 			return nil, err
 		}
 		lis = append(lis, l)
@@ -100,7 +120,7 @@ func (c *Cluster) Peers() string {
 func (c *Cluster) Args(id int) []string {
 	s := c.spec
 	args := []string{"-id", strconv.Itoa(id), "-peers", c.Peers(), "-data-dir", filepath.Join(s.Dir, fmt.Sprintf("n%d", id)),
-		"-fsync=" + strconv.FormatBool(s.Fsync)}
+		"-fsync=" + strconv.FormatBool(s.Fsync), "-parent-fd", "3"}
 	if s.TickMs > 0 {
 		args = append(args, "-tick-ms", strconv.Itoa(s.TickMs))
 	}
@@ -128,8 +148,17 @@ func (c *Cluster) Start(id int) error {
 	if err != nil {
 		return err
 	}
+	if c.parentR == nil {
+		logf.Close()
+		return errors.New("bench: cluster stopped")
+	}
 	cmd := exec.Command(c.spec.Bin, c.Args(id)...)
 	cmd.Stdout, cmd.Stderr = logf, logf
+	// fd 3 in the child: the parent-death pipe (-parent-fd 3).
+	cmd.ExtraFiles = []*os.File{c.parentR}
+	// Its own process group, so that signals reach anything it starts and
+	// a terminal's ^C reaches only this process, which stops the cluster.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		logf.Close()
 		return fmt.Errorf("bench: start node %d: %w", id, err)
@@ -170,7 +199,8 @@ func (c *Cluster) PIDs() map[string]int {
 func (c *Cluster) Kill(id int) error { return c.signal(id, syscall.SIGKILL, 0) }
 
 // Stop shuts every running node down with SIGTERM (graceful), killing any
-// that has not exited after 10 s.
+// that has not exited after 10 s, and closes the parent-death pipe. It is
+// idempotent; tests call it from t.Cleanup.
 func (c *Cluster) Stop() {
 	var wg sync.WaitGroup
 	for _, id := range c.ids {
@@ -181,6 +211,13 @@ func (c *Cluster) Stop() {
 		}()
 	}
 	wg.Wait()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.parentW != nil {
+		c.parentW.Close()
+		c.parentR.Close()
+		c.parentW, c.parentR = nil, nil
+	}
 }
 
 // signal sends sig to node id and waits for it to exit; after grace (if
@@ -193,14 +230,15 @@ func (c *Cluster) signal(id int, sig syscall.Signal, grace time.Duration) error 
 	if !ok {
 		return fmt.Errorf("bench: node %d is not running", id)
 	}
-	if err := p.Process.Signal(sig); err != nil && !errors.Is(err, os.ErrProcessDone) {
+	// The whole process group (the server's pid is its group's ID).
+	if err := syscall.Kill(-p.Process.Pid, sig); err != nil && !errors.Is(err, syscall.ESRCH) {
 		return err
 	}
 	if grace > 0 {
 		select {
 		case <-done:
 		case <-time.After(grace):
-			p.Process.Kill()
+			syscall.Kill(-p.Process.Pid, syscall.SIGKILL)
 		}
 	}
 	<-done

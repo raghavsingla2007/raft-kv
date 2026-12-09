@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -84,6 +85,8 @@ func TestServer_SingleNodeServesAndShutsDownOnSIGTERM(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
+		// Whatever happens to the test, the server does not outlive it.
+		t.Cleanup(func() { cmd.Process.Kill() })
 		return cmd, &stderr
 	}
 	stop := func(cmd *exec.Cmd, stderr *bytes.Buffer) {
@@ -131,4 +134,54 @@ func TestServer_SingleNodeServesAndShutsDownOnSIGTERM(t *testing.T) {
 		t.Fatalf("Get after restart = %q %v %v\n%s", v, found, err, stderr)
 	}
 	stop(cmd, stderr)
+}
+
+// TestServer_ExitsWhenItsParentDies: with -parent-fd, the server shuts
+// down by itself (exit status 1, after a graceful stop) as soon as the
+// pipe's write end, held only by its parent, is closed: it never outlives
+// a test or benchmark process that dies without stopping it.
+func TestServer_ExitsWhenItsParentDies(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := lis.Addr().String()
+	lis.Close()
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-id", "1", "-peers", "1="+addr, "-data-dir", t.TempDir(), "-parent-fd", "3")
+	cmd.Env = append(os.Environ(), serverEnv+"=1")
+	cmd.ExtraFiles = []*os.File{pr}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill() })
+	pr.Close()
+	c, err := client.New(client.Config{Servers: map[clientsm.ServerID]string{1: addr}, OpTimeout: 20 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.Put(context.Background(), "k", []byte("v")); err != nil {
+		t.Fatalf("Put: %v\n%s", err, &stderr)
+	}
+	pw.Close() // as if the parent died
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+			t.Fatalf("exit %v, want status 1\n%s", err, &stderr)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatalf("still running 20 s after its parent pipe closed\n%s", &stderr)
+	}
+	if !strings.Contains(stderr.String(), "parent process exited") {
+		t.Fatalf("log:\n%s", &stderr)
+	}
 }

@@ -181,8 +181,9 @@ func TestRun_ManagedCluster(t *testing.T) {
 		t.Skip("server processes; runs without -short")
 	}
 	bin := buildServer(t)
-	dir := t.TempDir()
-	out := filepath.Join(dir, "r.json")
+	out := filepath.Join(t.TempDir(), "r.json")
+	// A -data-dir that does not exist yet is created.
+	dir := filepath.Join(t.TempDir(), "new", "cluster")
 	var stdout, stderr bytes.Buffer
 	args := []string{"run", "-cluster-bin", bin, "-nodes", "3", "-data-dir", dir, "-election-ticks", "12", "-workload", "write",
 		"-clients", "2", "-warmup", "100ms", "-duration", "300ms", "-reps", "1", "-keys", "20", "-settle-load", "0", "-out", out}
@@ -221,7 +222,7 @@ func TestCluster_KillAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cl.Stop()
+	t.Cleanup(cl.Stop)
 	servers, err := parseServers(cl.Peers())
 	if err != nil {
 		t.Fatal(err)
@@ -299,5 +300,137 @@ func TestFailover_ShortRun(t *testing.T) {
 	}
 	if r.ElectionMs.N != 2 || r.FailoverMs.Max < r.FailoverMs.Median || len(r.Env.ServerRSSMB) != 3 {
 		t.Fatalf("distributions %+v %+v, rss %v", r.ElectionMs, r.FailoverMs, r.Env.ServerRSSMB)
+	}
+}
+
+// serversUnder returns the PIDs of running raftkv-server processes whose
+// command line mentions dir (their -data-dir is under it).
+func serversUnder(t *testing.T, dir string) []string {
+	t.Helper()
+	out, err := exec.Command("pgrep", "-f", "raftkv-server.*-data-dir "+dir).Output()
+	if err != nil {
+		return nil // pgrep exits 1 when nothing matches
+	}
+	return strings.Fields(string(out))
+}
+
+// waitNoServers waits until no raftkv-server with a data directory under
+// dir is running.
+func waitNoServers(t *testing.T, dir string, d time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for {
+		left := serversUnder(t, dir)
+		if len(left) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("raftkv-server processes %v under %s still running after %v", left, dir, d)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// panicHelperEnv makes TestHelper_PanicWithCluster run (in a subprocess
+// started by TestRegression_PanickingTestLeavesNoServers): "test" panics
+// in the test goroutine, "goroutine" in another goroutine, which kills the
+// process without running any cleanup.
+const panicHelperEnv = "RAFTKV_PANIC_HELPER"
+
+// TestHelper_PanicWithCluster starts a 3-node cluster with the usual
+// t.Cleanup, waits until it serves, and panics. It only runs as the
+// subprocess of TestRegression_PanickingTestLeavesNoServers.
+func TestHelper_PanicWithCluster(t *testing.T) {
+	mode := os.Getenv(panicHelperEnv)
+	if mode == "" {
+		t.Skip("helper of TestRegression_PanickingTestLeavesNoServers")
+	}
+	cl, err := bench.StartCluster(bench.ClusterSpec{Bin: os.Getenv("RAFTKV_PANIC_BIN"), Nodes: 3, Dir: os.Getenv("RAFTKV_PANIC_DIR"), Fsync: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cl.Stop)
+	servers, err := parseServers(cl.Peers())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := client.New(client.Config{Servers: servers, OpTimeout: 20 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Put(context.Background(), "a", []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Println("CLUSTER UP")
+	if mode == "goroutine" {
+		done := make(chan struct{})
+		go func() { panic("helper: panic in another goroutine") }()
+		<-done
+	}
+	panic("helper: panic in the test goroutine")
+}
+
+// TestRegression_PanickingTestLeavesNoServers: a test that panics while
+// its cluster of server processes runs leaves no raftkv-server behind.
+// When the test goroutine panics, its t.Cleanup stops the cluster; when
+// another goroutine panics, the process dies at once without any cleanup,
+// and the servers exit by themselves when their parent-death pipe closes
+// (-parent-fd). Before this, a panicking test (TestFailover_ShortRun on
+// the clientsm overflow of task 6.3a) left eleven servers fsyncing for
+// hours, which skewed the chunk-6 benchmarks.
+func TestRegression_PanickingTestLeavesNoServers(t *testing.T) {
+	if testing.Short() {
+		t.Skip("server processes; runs without -short")
+	}
+	bin := buildServer(t)
+	for _, mode := range []string{"test", "goroutine"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			cmd := exec.Command(os.Args[0], "-test.run", "^TestHelper_PanicWithCluster$", "-test.count", "1")
+			cmd.Env = append(os.Environ(), panicHelperEnv+"="+mode, "RAFTKV_PANIC_BIN="+bin, "RAFTKV_PANIC_DIR="+dir)
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), "CLUSTER UP") || !strings.Contains(string(out), "panic: helper") {
+				t.Fatalf("helper did not start its cluster and panic: %v\n%s", err, out)
+			}
+			waitNoServers(t, dir, 15*time.Second)
+		})
+	}
+}
+
+// TestRun_InterruptStopsServersAndRemovesTheTempDir: a benchmark whose
+// context is cancelled (SIGINT or SIGTERM in main) stops its servers,
+// removes its temporary data directory and exits 1.
+func TestRun_InterruptStopsServersAndRemovesTheTempDir(t *testing.T) {
+	if testing.Short() {
+		t.Skip("server processes; runs without -short")
+	}
+	bin := buildServer(t)
+	out := filepath.Join(t.TempDir(), "r.json")
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		// Cancel once the servers run (during the warmup).
+		deadline := time.Now().Add(20 * time.Second)
+		for len(serversUnder(t, tmp)) < 3 && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		time.Sleep(500 * time.Millisecond)
+		cancel()
+	}()
+	var stdout, stderr bytes.Buffer
+	args := []string{"run", "-cluster-bin", bin, "-nodes", "3", "-workload", "write", "-clients", "2", "-warmup", "30s",
+		"-duration", "30s", "-reps", "1", "-keys", "20", "-settle-load", "0", "-out", out}
+	start := time.Now()
+	if code := runCtx(ctx, args, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "interrupted") {
+		t.Fatalf("exit %d, want 1 with \"interrupted\"\n%s\n%s", code, &stdout, &stderr)
+	}
+	if d := time.Since(start); d > 25*time.Second {
+		t.Fatalf("took %v after the interrupt; want it to stop early", d)
+	}
+	waitNoServers(t, tmp, 15*time.Second)
+	left, err := os.ReadDir(tmp)
+	if err != nil || len(left) != 0 {
+		t.Fatalf("temporary directory not removed: %v %v", left, err)
 	}
 }

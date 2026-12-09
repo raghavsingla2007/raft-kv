@@ -250,7 +250,9 @@ func TestMemStorage_SaveRejectsInvalidInput(t *testing.T) {
 		{"entries not contiguous", 0, []raft.Entry{{Index: 3, Term: 1}, {Index: 5, Term: 1}}, nil, nil},
 		{"truncate beyond last", 4, nil, nil, nil},
 		{"entries do not follow truncation", 2, ents(1, 3, 3), nil, nil},
-		{"snapshot not supported yet", 0, nil, &raft.Snapshot{Index: 1, Term: 1}, nil},
+		{"snapshot at index 0", 0, nil, &raft.Snapshot{Index: 0, Term: 1}, nil},
+		{"truncate inside the snapshot", 2, nil, &raft.Snapshot{Index: 3, Term: 1}, nil},
+		{"entries do not follow the snapshot", 0, ents(1, 3, 3), &raft.Snapshot{Index: 5, Term: 1}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -332,4 +334,158 @@ func TestMemStorage_DurableTermSeesOnlySyncedEntries(t *testing.T) {
 		}
 		return 0, false
 	})
+}
+
+func snapOf(index, term uint64, data string) *raft.Snapshot {
+	return &raft.Snapshot{Index: index, Term: term, Data: []byte(data)}
+}
+
+// TestMemStorage_SnapshotKeepsOrDiscardsTheLog: a saved snapshot drops
+// the entries it covers; it keeps the entries after its index only if the
+// entry there has its term (Fig. 13, rules 6 and 7); a truncation after a
+// snapshot in the same Save may lie beyond the log; Load returns the
+// snapshot and the entries after it, and DurableTerm sees the snapshot's
+// index but not the compacted prefix.
+func TestMemStorage_SnapshotKeepsOrDiscardsTheLog(t *testing.T) {
+	tests := []struct {
+		name  string
+		snap  *raft.Snapshot
+		trunc uint64
+		es    []raft.Entry
+		want  [][2]uint64
+		last  uint64
+	}{
+		{"matching entry: suffix kept", snapOf(3, 1, "s"), 0, nil, [][2]uint64{{4, 2}, {5, 2}}, 5},
+		{"conflicting entry: log discarded", snapOf(4, 3, "s"), 0, nil, nil, 4},
+		{"beyond the log", snapOf(9, 2, "s"), 0, nil, nil, 9},
+		{"truncation beyond the log after it", snapOf(9, 2, "s"), 10, ents(3, 10, 11), [][2]uint64{{10, 3}, {11, 3}}, 11},
+		{"suffix kept, then truncated and replaced", snapOf(3, 1, "s"), 5, ents(3, 5, 5), [][2]uint64{{4, 2}, {5, 3}}, 5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := NewMemStorage()
+			mustSave(t, s, hs(2, 0), 0, append(ents(1, 1, 3), ents(2, 4, 5)...))
+			mustSync(t, s)
+			if err := s.Save(nil, tt.trunc, tt.es, tt.snap); err != nil {
+				t.Fatal(err)
+			}
+			mustSync(t, s)
+			rs := mustLoad(t, s)
+			if rs.Snapshot == nil || rs.Snapshot.Index != tt.snap.Index || string(rs.Snapshot.Data) != "s" {
+				t.Fatalf("snapshot %+v, want %+v", rs.Snapshot, tt.snap)
+			}
+			if _, pairs := summary(rs); !equalPairs(pairs, tt.want) || s.DurableLastIndex() != tt.last {
+				t.Fatalf("entries %v (last %d), want %v (last %d)", pairs, s.DurableLastIndex(), tt.want, tt.last)
+			}
+			if term, ok := s.DurableTerm(tt.snap.Index); !ok || term != tt.snap.Term {
+				t.Fatalf("DurableTerm(snapshot index) = %d, %v", term, ok)
+			}
+			if _, ok := s.DurableTerm(tt.snap.Index - 1); ok {
+				t.Fatal("DurableTerm reports a term inside the compacted prefix")
+			}
+		})
+	}
+}
+
+// TestMemStorage_CompactIsDurableAtOnce: Compact drops the covered entries
+// of the durable log immediately; it refuses to run with writes pending,
+// at or below the current snapshot, and at an entry the durable log does
+// not hold with that term.
+func TestMemStorage_CompactIsDurableAtOnce(t *testing.T) {
+	s := NewMemStorage()
+	mustSave(t, s, hs(1, 0), 0, ents(1, 1, 6))
+	if err := s.Compact(*snapOf(3, 1, "x")); err == nil {
+		t.Fatal("Compact with a write pending accepted")
+	}
+	mustSync(t, s)
+	for _, bad := range []*raft.Snapshot{snapOf(7, 1, ""), snapOf(3, 2, "")} {
+		if err := s.Compact(*bad); err == nil {
+			t.Fatalf("Compact(%+v) accepted", bad)
+		}
+	}
+	if err := s.Compact(*snapOf(4, 1, "x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Compact(*snapOf(4, 1, "x")); err == nil {
+		t.Fatal("Compact at the current snapshot's index accepted")
+	}
+	rs := mustLoad(t, s)
+	if _, pairs := summary(rs); rs.Snapshot.Index != 4 || !equalPairs(pairs, [][2]uint64{{5, 1}, {6, 1}}) {
+		t.Fatalf("after Compact: snapshot %+v, entries %v", rs.Snapshot, pairs)
+	}
+	if i, term := s.DurableSnapshot(); i != 4 || term != 1 || string(s.DurableSnapshotData()) != "x" {
+		t.Fatalf("DurableSnapshot = %d, %d", i, term)
+	}
+}
+
+// TestMemStorage_CrashWithAPendingSnapshot: a crash before the sync of a
+// Save that installs a snapshot loses it (LoseUnsynced) or keeps a prefix
+// of its records (KeepPrefix: the hard state, the snapshot as one whole
+// record, the truncation, the entries). Every outcome is the old state or
+// the snapshot with what the rules leave after it, and a node restarts
+// from each.
+func TestMemStorage_CrashWithAPendingSnapshot(t *testing.T) {
+	setup := func() *MemStorage {
+		s := NewMemStorage()
+		if err := s.SetTornPercent(0); err != nil {
+			t.Fatal(err)
+		}
+		mustSave(t, s, hs(1, 0), 0, ents(1, 1, 5))
+		mustSync(t, s)
+		// Install (4, t3), which conflicts with (4, t1) (rule 7), with
+		// the entries after it replaced.
+		if err := s.Save(hs(3, 0), 5, ents(3, 5, 6), snapOf(4, 3, "s")); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	restart := func(rs raft.RestoredState) {
+		t.Helper()
+		cfg := raft.Config{ID: 1, Peers: []raft.ID{1, 2, 3}, ElectionTicks: 10, HeartbeatTicks: 1, Rand: &scriptedRand{vals: []int{0}}}
+		if _, err := raft.NewNode(cfg, rs); err != nil {
+			t.Fatalf("restart from %+v: %v", rs, err)
+		}
+	}
+	s := setup()
+	s.Crash(CrashLoseUnsynced, nil)
+	if rs := mustLoad(t, s); rs.Snapshot != nil || len(rs.Entries) != 5 || rs.HardState.Term != 1 {
+		t.Fatalf("LoseUnsynced: %+v", rs)
+	} else {
+		restart(rs)
+	}
+	// Records: hard state, snapshot, truncation, entry 5, entry 6.
+	want := []struct {
+		term     uint64
+		snap     uint64
+		entries  [][2]uint64
+		lastIdx  uint64
+		describe string
+	}{
+		{1, 0, [][2]uint64{{1, 1}, {2, 1}, {3, 1}, {4, 1}, {5, 1}}, 5, "nothing kept"},
+		{3, 0, [][2]uint64{{1, 1}, {2, 1}, {3, 1}, {4, 1}, {5, 1}}, 5, "hard state"},
+		{3, 4, nil, 4, "snapshot: the conflicting log discarded"},
+		{3, 4, nil, 4, "truncation beyond the log: a no-op"},
+		{3, 4, [][2]uint64{{5, 3}}, 5, "entry 5"},
+		{3, 4, [][2]uint64{{5, 3}, {6, 3}}, 6, "everything"},
+	}
+	for keep, w := range want {
+		s := setup()
+		vals := []int{keep}
+		if keep > 0 {
+			vals = append(vals, 99) // not torn
+		}
+		if rep := s.Crash(CrashKeepPrefix, &scriptedRand{vals: vals}); rep.Kept != keep || rep.Pending != 5 {
+			t.Fatalf("keep %d: report %+v", keep, rep)
+		}
+		rs := mustLoad(t, s)
+		var snap uint64
+		if rs.Snapshot != nil {
+			snap = rs.Snapshot.Index
+		}
+		h, pairs := summary(rs)
+		if h.Term != w.term || snap != w.snap || !equalPairs(pairs, w.entries) || s.DurableLastIndex() != w.lastIdx {
+			t.Fatalf("keep %d (%s): term %d, snapshot %d, entries %v, last %d", keep, w.describe, h.Term, snap, pairs, s.DurableLastIndex())
+		}
+		restart(rs)
+	}
 }

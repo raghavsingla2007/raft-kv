@@ -219,6 +219,10 @@ func (r *recordingStorage) Save(hs *raft.HardState, trunc uint64, ents []raft.En
 	return nil
 }
 
+// Compact passes a snapshot through to the inner storage (the server
+// takes no snapshots before task 7.4).
+func (r *recordingStorage) Compact(snap raft.Snapshot) error { return r.inner.Compact(snap) }
+
 // checkSendable checks m against the durable state (docs/PLAN.md §4.5
 // persistence ordering): the durable term covers m.Term; a vote request or
 // grant has its vote durable; an append's entries and a success reply's

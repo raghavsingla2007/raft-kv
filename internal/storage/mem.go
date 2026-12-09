@@ -47,34 +47,70 @@ const (
 	recHardState recordKind = iota + 1
 	recTruncate
 	recEntry
+	recSnapshot
 )
 
 // record is one unit of a write, the granularity at which CrashKeepPrefix
-// cuts (one WAL record in the real storage).
+// cuts (one WAL record in the real storage; a snapshot is one record,
+// written atomically).
 type record struct {
 	kind         recordKind
 	hs           raft.HardState
 	truncateFrom uint64
 	entry        raft.Entry
+	snap         raft.Snapshot
 }
 
-// memState is a materialized durable state.
+// memState is a materialized durable state: a snapshot (index 0: none)
+// and the entries after it.
 type memState struct {
 	hs      raft.HardState
-	entries []raft.Entry // entries[i].Index == i+1
+	snap    raft.Snapshot
+	entries []raft.Entry // entries[i].Index == snap.Index+1+i
 }
 
-func (st *memState) lastIndex() uint64 { return uint64(len(st.entries)) }
+func (st *memState) lastIndex() uint64 { return st.snap.Index + uint64(len(st.entries)) }
+
+// term returns the term at index i, including the snapshot's index; ok is
+// false beyond the log and inside the compacted prefix.
+func (st *memState) term(i uint64) (uint64, bool) {
+	switch {
+	case i == st.snap.Index:
+		return st.snap.Term, true
+	case i < st.snap.Index || i > st.lastIndex():
+		return 0, false
+	}
+	return st.entries[i-st.snap.Index-1].Term, true
+}
 
 func (st *memState) apply(r record) {
 	switch r.kind {
 	case recHardState:
 		st.hs = r.hs
 	case recTruncate:
-		st.entries = st.entries[:r.truncateFrom-1]
+		if r.truncateFrom <= st.lastIndex() {
+			st.entries = st.entries[:r.truncateFrom-1-st.snap.Index]
+		}
 	case recEntry:
 		st.entries = append(st.entries, r.entry)
+	case recSnapshot:
+		// Fig. 13: keep the entries after the snapshot's index only if
+		// the entry there has the snapshot's term.
+		if t, ok := st.term(r.snap.Index); ok && t == r.snap.Term && r.snap.Index >= st.snap.Index {
+			st.entries = slices.Clone(st.entries[r.snap.Index-st.snap.Index:])
+		} else {
+			st.entries = nil
+		}
+		st.snap = r.snap
 	}
+}
+
+// clone returns a deep enough copy for validation (entries are never
+// modified in place).
+func (st *memState) clone() memState {
+	c := *st
+	c.entries = slices.Clone(st.entries)
+	return c
 }
 
 // CrashReport describes what a Crash did to the pending writes.
@@ -99,9 +135,9 @@ type CrashReport struct {
 type MemStorage struct {
 	durable memState
 	pending [][]record
-	// logicalLast is the last index of the log as it will be once every
-	// pending batch is synced; Save validates against it.
-	logicalLast uint64
+	// logical is the state as it will be once every pending batch is
+	// synced; Save validates against it.
+	logical     memState
 	tornPercent int
 }
 
@@ -126,39 +162,80 @@ func (s *MemStorage) SetTornPercent(p int) error {
 // Save records one Ready's persistence as a pending batch. Nothing in it is
 // durable until CompleteSync folds it in.
 func (s *MemStorage) Save(hs *raft.HardState, truncateFrom uint64, ents []raft.Entry, snap *raft.Snapshot) error {
-	if snap != nil {
-		return errors.New("storage: snapshots are not supported yet (chunk 7)")
+	batch, err := validateSave(&s.logical, hs, truncateFrom, ents, snap)
+	if err != nil {
+		return err
 	}
-	if hs == nil && truncateFrom == 0 && len(ents) == 0 {
-		return errors.New("storage: empty Save (drivers must skip Readys with nothing to persist)")
+	for _, r := range batch {
+		s.logical.apply(r)
 	}
-	last := s.logicalLast
-	if truncateFrom != 0 {
-		if truncateFrom > last {
-			return fmt.Errorf("storage: truncate from %d beyond last index %d", truncateFrom, last)
-		}
-		last = truncateFrom - 1
-	}
-	for _, e := range ents {
-		if e.Index != last+1 {
-			return fmt.Errorf("storage: entry index %d does not follow index %d", e.Index, last)
-		}
-		last = e.Index
-	}
+	s.pending = append(s.pending, batch)
+	return nil
+}
 
-	batch := make([]record, 0, 2+len(ents))
+// validateSave checks one Save against st (the state it applies to) and
+// returns its records. It changes nothing.
+func validateSave(st *memState, hs *raft.HardState, truncateFrom uint64, ents []raft.Entry, snap *raft.Snapshot) ([]record, error) {
+	if hs == nil && truncateFrom == 0 && len(ents) == 0 && snap == nil {
+		return nil, errors.New("storage: empty Save (drivers must skip Readys with nothing to persist)")
+	}
+	next := st.clone()
+	batch := make([]record, 0, 3+len(ents))
 	if hs != nil {
 		batch = append(batch, record{kind: recHardState, hs: *hs})
 	}
-	if truncateFrom != 0 {
-		batch = append(batch, record{kind: recTruncate, truncateFrom: truncateFrom})
+	if snap != nil {
+		if snap.Index == 0 || snap.Term == 0 {
+			return nil, fmt.Errorf("storage: snapshot at (%d, t%d)", snap.Index, snap.Term)
+		}
+		c := *snap
+		c.Data = slices.Clone(snap.Data)
+		r := record{kind: recSnapshot, snap: c}
+		next.apply(r)
+		batch = append(batch, r)
 	}
+	if truncateFrom != 0 {
+		switch {
+		case truncateFrom <= next.snap.Index:
+			return nil, fmt.Errorf("storage: truncate from %d inside the snapshot (index %d)", truncateFrom, next.snap.Index)
+		case truncateFrom > next.lastIndex() && snap == nil:
+			return nil, fmt.Errorf("storage: truncate from %d beyond last index %d", truncateFrom, next.lastIndex())
+		}
+		r := record{kind: recTruncate, truncateFrom: truncateFrom}
+		next.apply(r)
+		batch = append(batch, r)
+	}
+	last := next.lastIndex()
 	for _, e := range ents {
+		if e.Index != last+1 {
+			return nil, fmt.Errorf("storage: entry index %d does not follow index %d", e.Index, last)
+		}
+		last = e.Index
 		e.Data = slices.Clone(e.Data)
 		batch = append(batch, record{kind: recEntry, entry: e})
 	}
-	s.pending = append(s.pending, batch)
-	s.logicalLast = last
+	return batch, nil
+}
+
+// Compact makes a snapshot the node took durable at once and drops the
+// log entries it covers (Storage.Compact): the simulator's driver takes
+// snapshots only between Readies, with no write pending, and models the
+// real server's synchronous snapshot file (written, fsynced and renamed
+// before the next Ready).
+func (s *MemStorage) Compact(snap raft.Snapshot) error {
+	if len(s.pending) > 0 {
+		return errors.New("storage: Compact with writes pending")
+	}
+	if snap.Index <= s.durable.snap.Index {
+		return fmt.Errorf("storage: compact at %d: already compacted to %d", snap.Index, s.durable.snap.Index)
+	}
+	if t, ok := s.durable.term(snap.Index); !ok || t != snap.Term {
+		return fmt.Errorf("storage: compact at (%d, t%d): the durable log does not hold that entry", snap.Index, snap.Term)
+	}
+	snap.Data = slices.Clone(snap.Data)
+	r := record{kind: recSnapshot, snap: snap}
+	s.durable.apply(r)
+	s.logical = s.durable.clone()
 	return nil
 }
 
@@ -205,7 +282,7 @@ func (s *MemStorage) Crash(mode CrashMode, r raft.Rand) CrashReport {
 		rep.Kept = k
 	}
 	s.pending = nil
-	s.logicalLast = s.durable.lastIndex()
+	s.logical = s.durable.clone()
 	return rep
 }
 
@@ -220,8 +297,23 @@ func (s *MemStorage) Load() (raft.RestoredState, error) {
 		e.Data = slices.Clone(e.Data)
 		ents[i] = e
 	}
-	return raft.RestoredState{HardState: s.durable.hs, Entries: ents}, nil
+	rs := raft.RestoredState{HardState: s.durable.hs, Entries: ents}
+	if s.durable.snap.Index != 0 {
+		snap := s.durable.snap
+		snap.Data = slices.Clone(snap.Data)
+		rs.Snapshot = &snap
+	}
+	return rs, nil
 }
+
+// DurableSnapshot returns the durable snapshot's index and term (0, 0 if
+// none): the durable log holds only the entries after it.
+func (s *MemStorage) DurableSnapshot() (index, term uint64) {
+	return s.durable.snap.Index, s.durable.snap.Term
+}
+
+// DurableSnapshotData returns the durable snapshot's data (nil if none).
+func (s *MemStorage) DurableSnapshotData() []byte { return s.durable.snap.Data }
 
 // DurableHardState returns the durable HardState (for invariant checks).
 func (s *MemStorage) DurableHardState() raft.HardState { return s.durable.hs }
@@ -229,15 +321,10 @@ func (s *MemStorage) DurableHardState() raft.HardState { return s.durable.hs }
 // DurableLastIndex returns the last durable log index.
 func (s *MemStorage) DurableLastIndex() uint64 { return s.durable.lastIndex() }
 
-// DurableTerm returns the term of the durable entry at index i. ok is false
-// if the durable log has no entry at i. Index 0 (the empty prefix) has term
-// 0, as in the Raft log.
+// DurableTerm returns the term of the durable entry at index i, including
+// the durable snapshot's last included entry. ok is false if the durable
+// log has no entry at i (beyond it, or inside the compacted prefix).
+// Index 0 (the empty prefix) has term 0, as in the Raft log.
 func (s *MemStorage) DurableTerm(i uint64) (term uint64, ok bool) {
-	if i == 0 {
-		return 0, true
-	}
-	if i > s.durable.lastIndex() {
-		return 0, false
-	}
-	return s.durable.entries[i-1].Term, true
+	return s.durable.term(i)
 }

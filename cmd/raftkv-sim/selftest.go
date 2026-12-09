@@ -18,16 +18,18 @@ import (
 // knobPitfalls maps each knob to the pitfall of docs/PLAN.md §7.7 it
 // reintroduces.
 var knobPitfalls = map[string]string{
-	"SkipVotePersist":     "P1",
-	"SkipTermPersist":     "P2",
-	"CommitOldTerm":       "P3",
-	"NaiveUpToDate":       "P4",
-	"AcceptStaleReplies":  "P7",
-	"AlwaysTruncate":      "P8",
-	"StaleLocalRead":      "P16",
-	"NoDedup":             "P21",
-	"FsyncOff":            "P20",
-	"ReadIndexBeforeNoop": "P17",
+	"SkipVotePersist":         "P1",
+	"SkipTermPersist":         "P2",
+	"CommitOldTerm":           "P3",
+	"NaiveUpToDate":           "P4",
+	"AcceptStaleReplies":      "P7",
+	"AlwaysTruncate":          "P8",
+	"StaleLocalRead":          "P16",
+	"NoDedup":                 "P21",
+	"FsyncOff":                "P20",
+	"ReadIndexBeforeNoop":     "P17",
+	"SnapshotWithoutSessions": "P14",
+	"InstallOlderSnapshot":    "P18",
 }
 
 // chaosFamily are the profiles that count as "the generic chaos profile"

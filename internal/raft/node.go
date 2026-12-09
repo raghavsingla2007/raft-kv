@@ -39,6 +39,11 @@ type Node struct {
 	readBcast  bool
 	readStates []ReadState
 
+	// pendingSnap is a snapshot installed from the leader that the next
+	// Ready hands to the driver (to persist and restore); nothing is
+	// applied until then.
+	pendingSnap *Snapshot
+
 	// Ready bookkeeping (§4.2 of the plan).
 	msgs        []Message
 	prevHS      HardState // the hard state last handed to the driver
@@ -105,7 +110,51 @@ func (n *Node) Status() Status {
 		Applied:   n.applied,
 		LastIndex: n.log.lastIndex(),
 		LastTerm:  n.log.lastTerm(),
+		SnapIndex: n.log.snapIndex,
+		SnapTerm:  n.log.snapTerm,
 	}
+}
+
+// LogTerm returns the term of the log entry at index i, including the
+// newest snapshot's last included entry (and 0 for index 0). ok is false
+// for an index beyond the log or inside the compacted prefix.
+func (n *Node) LogTerm(i uint64) (term uint64, ok bool) {
+	if i == 0 {
+		return 0, true
+	}
+	return n.log.term(i)
+}
+
+// Snapshot returns the node's newest snapshot (nil if none): taken with
+// Compact, installed from the leader, or restored at start. Its Data is
+// shared and must not be modified.
+func (n *Node) Snapshot() *Snapshot {
+	if n.log.snapshot == nil {
+		return nil
+	}
+	s := *n.log.snapshot
+	return &s
+}
+
+// Compact tells the node that the driver took a snapshot of its state
+// machine after applying index (§7, docs/PLAN.md §6): the node keeps data
+// as its newest snapshot, to send to followers that need entries before
+// it, and discards the log entries up to index. index must be applied and
+// above the current snapshot. The driver persists the snapshot (and may
+// drop the covered log) before its next Ready.
+func (n *Node) Compact(index uint64, data []byte) error {
+	if index <= n.log.snapIndex {
+		return fmt.Errorf("raft: compact at %d: the log is already compacted to %d", index, n.log.snapIndex)
+	}
+	if index > n.applied {
+		return fmt.Errorf("raft: compact at %d: only %d is applied", index, n.applied)
+	}
+	t, ok := n.log.term(index)
+	if !ok {
+		return fmt.Errorf("raft: compact at %d: no entry there", index)
+	}
+	n.log.compact(index, t, data)
+	return nil
 }
 
 // Entries returns a copy of the log entries with indices in [lo, hi), for
@@ -153,9 +202,14 @@ func (n *Node) Step(m Message) error {
 	if _, ok := n.peerIndex(m.From); !ok {
 		return fmt.Errorf("raft: message from unknown node %d", m.From)
 	}
-	if m.Type == MsgApp {
+	switch m.Type {
+	case MsgApp:
 		if err := validateApp(m); err != nil {
 			return err
+		}
+	case MsgSnap:
+		if s := m.Snapshot; s == nil || s.Index == 0 || s.Term == 0 || s.Term > m.Term {
+			return fmt.Errorf("raft: MsgSnap from %d in term %d carries an invalid snapshot %+v", m.From, m.Term, m.Snapshot)
 		}
 	}
 	if !n.stepTerm(m) {
@@ -170,9 +224,10 @@ func (n *Node) Step(m Message) error {
 		n.handleApp(m)
 	case MsgAppResp:
 		return n.handleAppResp(m)
-	case MsgSnap, MsgSnapResp:
-		// Snapshots (chunk 7) handle these; the term rules above already
-		// applied.
+	case MsgSnap:
+		n.handleSnap(m)
+	case MsgSnapResp:
+		return n.handleSnapResp(m)
 	default:
 		return fmt.Errorf("raft: unknown message type %v", m.Type)
 	}
@@ -200,6 +255,9 @@ func (n *Node) Propose(cmd []byte) (index, term uint64, err error) {
 // durable locally (§4.5 of the plan, persistence rule 4) and not yet handed
 // out.
 func (n *Node) committedToApply() []Entry {
+	if n.pendingSnap != nil {
+		return nil // the snapshot goes first (§7)
+	}
 	hi := min(n.commit, n.log.stableTo)
 	if hi <= n.applying {
 		return nil
@@ -214,6 +272,7 @@ func (n *Node) HasReady() bool {
 		return false
 	}
 	return n.hardState() != n.prevHS ||
+		n.pendingSnap != nil ||
 		n.log.pendingTruncate != 0 ||
 		len(n.log.unstableEntries()) > 0 ||
 		len(n.msgs) > 0 ||
@@ -235,6 +294,13 @@ func (n *Node) Ready() Ready {
 		// Unchanged outside the raftbugs build.
 		out := n.cfg.Bugs.persisted(hs)
 		rd.HardState = &out
+	}
+	if s := n.pendingSnap; s != nil {
+		// The driver persists it and restores its state machine from it
+		// before applying anything after it (§7).
+		rd.Snapshot = s
+		n.pendingSnap = nil
+		n.applying = s.Index
 	}
 	rd.TruncateFrom = n.log.pendingTruncate
 	n.log.pendingTruncate = 0
@@ -260,6 +326,11 @@ func (n *Node) Advance(rd Ready) {
 		panic("raft: invariant violated: Advance called without an outstanding Ready")
 	}
 	n.outstanding = false
+	if rd.Snapshot != nil {
+		// Everything up to the snapshot is durable: in the snapshot.
+		n.log.stableTo = max(n.log.stableTo, rd.Snapshot.Index)
+		n.applied = rd.Snapshot.Index
+	}
 	n.log.stableAfter(rd.Entries)
 	n.selfPersisted()
 	if k := len(rd.CommittedEntries); k > 0 {

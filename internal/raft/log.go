@@ -10,9 +10,14 @@ import (
 //
 // Invariant: entries[i].Index == snapIndex+1+i, and terms never decrease.
 type raftLog struct {
-	snapIndex uint64 // lastIncludedIndex (0 until snapshots land, chunk 7)
+	snapIndex uint64 // lastIncludedIndex of the newest snapshot (0: none)
 	snapTerm  uint64 // lastIncludedTerm
-	entries   []Entry
+	// snapshot is the newest snapshot (nil until the first one): taken by
+	// this node (compact), installed from a leader (restore) or restored
+	// at start. A leader sends it to followers that need entries it no
+	// longer holds (§7).
+	snapshot *Snapshot
+	entries  []Entry
 
 	// handedTo is the last index handed to the driver for persistence (in a
 	// Ready, durable or still pending). Entries after it go into the next
@@ -30,7 +35,12 @@ type raftLog struct {
 func newRaftLog(snap *Snapshot, ents []Entry) (*raftLog, error) {
 	l := &raftLog{}
 	if snap != nil {
+		if snap.Index == 0 || snap.Term == 0 {
+			return nil, fmt.Errorf("raft: restored snapshot at (%d, t%d): index and term must be positive", snap.Index, snap.Term)
+		}
 		l.snapIndex, l.snapTerm = snap.Index, snap.Term
+		s := *snap
+		l.snapshot = &s
 	}
 	prevTerm := l.snapTerm
 	for i, e := range ents {
@@ -163,6 +173,55 @@ func (l *raftLog) stableAfter(persisted []Entry) {
 		}
 		l.stableTo = e.Index
 	}
+}
+
+// compact discards the entries up to index, which the snapshot (index,
+// term, data) now covers (§7). The caller checks that index is applied.
+func (l *raftLog) compact(index, term uint64, data []byte) {
+	if index <= l.snapIndex || index > l.lastIndex() {
+		panic(fmt.Sprintf("raft: invariant violated: compact at %d outside log [%d,%d]", index, l.firstIndex(), l.lastIndex()))
+	}
+	// A copy, so the compacted entries' memory is released.
+	l.entries = append([]Entry(nil), l.entries[index-l.snapIndex:]...)
+	l.snapIndex, l.snapTerm = index, term
+	l.snapshot = &Snapshot{Index: index, Term: term, Data: data}
+}
+
+// restore installs a snapshot received from the leader (Fig. 13, rules
+// 6 and 7): if the log holds an entry at the snapshot's index with its
+// term, the entries after it are kept; otherwise the whole log is
+// discarded. It reports whether the suffix was kept.
+//
+// The driver's log follows through the Ready that carries the snapshot:
+// its storage drops the entries the snapshot covers (and the whole log
+// unless the entry at the snapshot's index matches), and TruncateFrom,
+// if set, is above the snapshot's index and removes entries handed over
+// earlier that the snapshot replaces.
+func (l *raftLog) restore(s Snapshot) (kept bool) {
+	t, ok := l.term(s.Index)
+	kept = ok && t == s.Term && s.Index >= l.snapIndex
+	if kept {
+		l.entries = append([]Entry(nil), l.entries[s.Index-l.snapIndex:]...)
+	} else {
+		if l.handedTo > s.Index || l.pendingTruncate != 0 {
+			// Entries after the snapshot that the driver may hold are
+			// not part of the new log.
+			l.pendingTruncate = s.Index + 1
+		}
+		l.entries = nil
+		l.stableTo = min(l.stableTo, s.Index)
+	}
+	if l.pendingTruncate != 0 && l.pendingTruncate <= s.Index {
+		// The snapshot drops everything up to its index; a truncation
+		// below it only has to remove what follows.
+		l.pendingTruncate = s.Index + 1
+	}
+	if l.handedTo < s.Index || !kept {
+		l.handedTo = s.Index
+	}
+	l.snapIndex, l.snapTerm = s.Index, s.Term
+	l.snapshot = &s
+	return kept
 }
 
 // isUpToDate reports whether a log ending at (lastIndex, lastTerm) is at

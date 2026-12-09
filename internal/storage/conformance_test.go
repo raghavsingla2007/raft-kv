@@ -143,7 +143,8 @@ func TestStorageConformance_RejectsInvalidSaves(t *testing.T) {
 		{"gap after the last index", saveOp{ents: ents(1, 5, 5)}, nil},
 		{"entries out of order", saveOp{ents: []raft.Entry{{Index: 4, Term: 1}, {Index: 6, Term: 1}}}, nil},
 		{"truncate beyond the log", saveOp{trunc: 4}, nil},
-		{"snapshot before chunk 7", saveOp{hs: hs(2, 0)}, &raft.Snapshot{Index: 1, Term: 1}},
+		{"snapshot at index 0", saveOp{hs: hs(2, 0)}, &raft.Snapshot{Index: 0, Term: 1}},
+		{"truncation inside the snapshot", saveOp{trunc: 2}, &raft.Snapshot{Index: 2, Term: 1}},
 	}
 	for _, impl := range conformanceImpls {
 		for _, b := range bad {

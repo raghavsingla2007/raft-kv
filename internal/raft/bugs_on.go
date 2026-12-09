@@ -33,6 +33,10 @@ type Bugs struct {
 	// the heartbeat round: a deposed leader serves reads from its stale
 	// state (P16 on the ReadIndex path).
 	ReadIndexSkipQuorum bool
+	// InstallOlderSnapshot installs a snapshot at or below the commit
+	// index instead of ignoring it: commitIndex and the state machine go
+	// back to it (P18).
+	InstallOlderSnapshot bool
 }
 
 func (b Bugs) persisted(hs HardState) HardState {
@@ -45,9 +49,10 @@ func (b Bugs) persisted(hs HardState) HardState {
 	return hs
 }
 
-func (b Bugs) commitOldTerm() bool       { return b.CommitOldTerm }
-func (b Bugs) naiveUpToDate() bool       { return b.NaiveUpToDate }
-func (b Bugs) acceptStaleReplies() bool  { return b.AcceptStaleReplies }
-func (b Bugs) alwaysTruncate() bool      { return b.AlwaysTruncate }
-func (b Bugs) readIndexBeforeNoop() bool { return b.ReadIndexBeforeNoop }
-func (b Bugs) readIndexSkipQuorum() bool { return b.ReadIndexSkipQuorum }
+func (b Bugs) commitOldTerm() bool        { return b.CommitOldTerm }
+func (b Bugs) naiveUpToDate() bool        { return b.NaiveUpToDate }
+func (b Bugs) acceptStaleReplies() bool   { return b.AcceptStaleReplies }
+func (b Bugs) alwaysTruncate() bool       { return b.AlwaysTruncate }
+func (b Bugs) readIndexBeforeNoop() bool  { return b.ReadIndexBeforeNoop }
+func (b Bugs) readIndexSkipQuorum() bool  { return b.ReadIndexSkipQuorum }
+func (b Bugs) installOlderSnapshot() bool { return b.InstallOlderSnapshot }

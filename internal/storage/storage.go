@@ -13,9 +13,17 @@ import "github.com/raghavsingla2007/raft-kv/internal/raft"
 type Storage interface {
 	// Load returns the durable state a node restarts from.
 	Load() (raft.RestoredState, error)
-	// Save persists one Ready's state as a unit: hs (if non-nil), then the
-	// truncation of entries with index >= truncateFrom (if non-zero), then
-	// ents. snap is reserved for InstallSnapshot (chunk 7) and must be nil
-	// until then.
+	// Save persists one Ready's state as a unit, in this order: hs (if
+	// non-nil); snap (if non-nil, a snapshot installed from the leader),
+	// which drops the entries it covers and keeps the entries after its
+	// index only if the entry at its index has its term, otherwise the
+	// whole log (Fig. 13, rules 6 and 7); the truncation of entries with
+	// index >= truncateFrom (if non-zero; after a snapshot in the same
+	// Save it may lie beyond the log, and then removes nothing); then
+	// ents.
 	Save(hs *raft.HardState, truncateFrom uint64, ents []raft.Entry, snap *raft.Snapshot) error
+	// Compact persists a snapshot the node took of its own state machine
+	// (raft.Node.Compact) and drops the log entries it covers. The entry
+	// at snap.Index must be durable with snap.Term.
+	Compact(snap raft.Snapshot) error
 }

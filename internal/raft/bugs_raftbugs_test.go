@@ -330,3 +330,25 @@ func TestHarnessCatches_TailoredNewLeader_ReadIndexBeforeNoop(t *testing.T) {
 		})
 	}
 }
+
+// TestBugs_InstallOlderSnapshot: with the knob, a follower installs a
+// snapshot at or below its commit index instead of ignoring it, and its
+// commit index and state machine go back to the snapshot (P18); correct
+// code ignores it.
+func TestBugs_InstallOlderSnapshot(t *testing.T) {
+	for _, knob := range []bool{false, true} {
+		rs := RestoredState{HardState: HardState{Term: 1}, Entries: logOf(1, 1, 1, 1, 1)}
+		n := buggyNode(t, 1, 3, Bugs{InstallOlderSnapshot: knob}, rs)
+		n.commit = 4
+		mustStep(t, n, snapMsg(1, 2, 1))
+		rd := n.Ready()
+		n.Advance(rd)
+		if knob {
+			if rd.Snapshot == nil || n.commit != 2 || n.applied != 2 {
+				t.Fatalf("knob: snapshot %+v, commit %d, applied %d; want the old snapshot installed at 2", rd.Snapshot, n.commit, n.applied)
+			}
+		} else if rd.Snapshot != nil || n.commit != 4 || rd.Messages[0].MatchIndex != 4 {
+			t.Fatalf("correct code installed an old snapshot: %+v, commit %d", rd, n.commit)
+		}
+	}
+}

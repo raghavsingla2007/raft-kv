@@ -460,6 +460,12 @@ func (w *WAL) Save(hs *raft.HardState, truncateFrom uint64, ents []raft.Entry, s
 	return nil
 }
 
+// Compact is not supported by the WAL yet (task 7.4): the real server
+// does not take snapshots until then.
+func (w *WAL) Compact(snap raft.Snapshot) error {
+	return errors.New("storage: WAL snapshots are not supported yet (task 7.4)")
+}
+
 // fail records a fatal error; every later call returns it.
 func (w *WAL) fail(err error) error {
 	w.err = fmt.Errorf("%w: %v", ErrFatal, err)

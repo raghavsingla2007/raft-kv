@@ -58,7 +58,7 @@ func newNetworkFrom(t *testing.T, n int, state func(ID) RestoredState, mutate fu
 		nw.ids = append(nw.ids, id)
 		nw.nodes[id] = nd
 		nw.cfgs[id] = cfg
-		nw.durable[id] = &durableState{hs: rs.HardState, ents: slices.Clone(rs.Entries)}
+		nw.durable[id] = &durableState{hs: rs.HardState, snap: rs.Snapshot, ents: slices.Clone(rs.Entries)}
 	}
 	return nw
 }
@@ -68,7 +68,7 @@ func newNetworkFrom(t *testing.T, n int, state func(ID) RestoredState, mutate fu
 func (nw *network) restart(id ID) {
 	nw.t.Helper()
 	d := nw.durable[id]
-	nd, err := NewNode(nw.cfgs[id], RestoredState{HardState: d.hs, Entries: slices.Clone(d.ents)})
+	nd, err := NewNode(nw.cfgs[id], d.restored())
 	if err != nil {
 		nw.t.Fatalf("restart %d: %v", id, err)
 	}
@@ -102,7 +102,7 @@ func (nw *network) settle() {
 				rd := n.Ready()
 				nw.durable[id].persist(rd)
 				for _, m := range rd.Messages {
-					if err := nw.durable[id].covers(m, n.log.term); err != nil {
+					if err := nw.durable[id].covers(m, n.LogTerm); err != nil {
 						nw.t.Fatal(err)
 					}
 					nw.checked++

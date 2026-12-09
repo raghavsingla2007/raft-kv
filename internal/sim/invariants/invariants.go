@@ -24,6 +24,15 @@
 //     actually sent names the same candidate, across restarts too (P1).
 //   - Replica convergence: replicas that applied the same entries have the
 //     same state-machine hash (checked by the caller at the end of a run).
+//
+// Snapshots (§7, docs/PLAN.md §7.5): a node's log may start after a
+// snapshot. Every check compares only the entries a node still holds; the
+// compacted prefix counts as present when the snapshot's (index, term) is
+// the committed entry at that index (Leader Completeness, Log Matching,
+// State Machine Safety). Snapshots at the same index must be byte-identical
+// on every node (the codec is deterministic), and a state machine restored
+// from a snapshot continues the apply order from the snapshot's index,
+// which must be above everything it applied before (P18).
 package invariants
 
 import (
@@ -128,14 +137,21 @@ type nodeState struct {
 	lifeTerm uint64
 	commit   uint64
 	applied  uint64
-	terms    []uint64 // terms of the log the node handed to storage; terms[i-1] is index i
+	// The log the node handed to storage: a snapshot (base, baseTerm) and
+	// the terms of the entries after it; terms[k] is index base+1+k.
+	base     uint64
+	baseTerm uint64
+	terms    []uint64
 
 	// While the node leads leadTerm (0 when it does not lead).
 	leadTerm     uint64
 	leadLast     uint64 // last index at the previous step
 	leadLastTerm uint64
 	leadLastHash uint64
-	lcChecked    uint64 // committed indices already checked for Leader Completeness
+	// leadLastHashed is false when the last entry was the snapshot's
+	// (its content is compacted).
+	leadLastHashed bool
+	lcChecked      uint64 // committed indices already checked for Leader Completeness
 }
 
 // Checker accumulates the global history the properties need. Lookups use
@@ -148,6 +164,13 @@ type Checker struct {
 	logs      map[logKey]logInfo  // Log Matching registry
 	committed []fact              // committed[i-1] is index i; a prefix of the log
 	applied   []fact              // applied[i-1] is index i
+	snapHash  map[uint64]snapFact // snapshot index -> its data's hash
+}
+
+// snapFact is the first snapshot seen at an index.
+type snapFact struct {
+	term, hash uint64
+	node       raft.ID
 }
 
 // New returns a checker for a cluster with the given node IDs.
@@ -160,6 +183,7 @@ func New(ids []raft.ID) *Checker {
 		leaderOf: make(map[uint64]raft.ID),
 		grantTo:  make(map[voteKey]raft.ID),
 		logs:     make(map[logKey]logInfo),
+		snapHash: make(map[uint64]snapFact),
 	}
 }
 
@@ -220,7 +244,20 @@ func (c *Checker) AfterStep(now int64, n NodeView) error {
 // registerCommitted records the entries the node newly committed, checking
 // them against what other nodes committed at the same indices.
 func (c *Checker) registerCommitted(now int64, n NodeView, st raft.Status, ns *nodeState) error {
-	ents, err := n.Entries(ns.commit+1, st.Commit+1)
+	lo := ns.commit + 1
+	if st.SnapIndex >= lo {
+		// The node's snapshot covers these: it must hold the committed
+		// entry at its index (and so, by Log Matching, the prefix).
+		if err := c.checkCommittedAt(now, StateMachineSafety, st.ID, st.SnapIndex, st.SnapTerm, "snapshot"); err != nil {
+			return err
+		}
+		lo = st.SnapIndex + 1
+	}
+	if lo > st.Commit {
+		ns.commit = st.Commit
+		return nil
+	}
+	ents, err := n.Entries(lo, st.Commit+1)
 	if err != nil {
 		return violation(StateMachineSafety, now, "node %d committed index %d beyond its log: %v", st.ID, st.Commit, err)
 	}
@@ -234,10 +271,47 @@ func (c *Checker) registerCommitted(now int64, n NodeView, st raft.Status, ns *n
 			f.atTerm = min(f.atTerm, st.Term)
 			continue
 		}
+		if e.Index != uint64(len(c.committed))+1 {
+			return violation(StateMachineSafety, now, "node %d committed index %d beyond the known committed prefix %d", st.ID, e.Index, len(c.committed))
+		}
 		c.committed = append(c.committed, fact{term: e.Term, hash: h, atTerm: st.Term, node: st.ID})
 	}
 	ns.commit = st.Commit
 	return nil
+}
+
+// checkCommittedAt checks that (index, term), which node id holds in a
+// snapshot, is the committed entry at index. A snapshot is taken only of
+// applied, so committed, entries, which every node registered as it
+// committed them.
+func (c *Checker) checkCommittedAt(now int64, property string, id raft.ID, index, term uint64, what string) error {
+	if index == 0 {
+		return nil
+	}
+	if index > uint64(len(c.committed)) {
+		return violation(property, now, "node %d holds a %s at (%d, t%d) beyond the known committed prefix %d", id, what, index, term, len(c.committed))
+	}
+	if f := c.committed[index-1]; f.term != term {
+		return violation(property, now, "node %d holds a %s at (%d, t%d) but (%d, t%d) is committed", id, what, index, term, index, f.term)
+	}
+	return nil
+}
+
+// entryAt reads the entry at index i of a node's log: its term and its
+// content hash. At the snapshot's index only the term is known (hasHash
+// false); below it, nothing (covered false means outside the log).
+func entryAt(n NodeView, st raft.Status, i uint64) (term, hash uint64, hasHash, ok bool) {
+	switch {
+	case i == st.SnapIndex:
+		return st.SnapTerm, 0, false, true
+	case i < st.SnapIndex:
+		return 0, 0, false, false
+	}
+	ents, err := n.Entries(i, i+1)
+	if err != nil || len(ents) != 1 {
+		return 0, 0, false, false
+	}
+	return ents[0].Term, EntryHash(ents[0]), true, true
 }
 
 // checkLeaderAppendOnly checks that a leader never shortens or rewrites its
@@ -247,22 +321,27 @@ func (c *Checker) checkLeaderAppendOnly(now int64, n NodeView, st raft.Status, n
 		if st.LastIndex < ns.leadLast {
 			return violation(LeaderAppendOnly, now, "leader %d of term %d: last index went from %d to %d", st.ID, st.Term, ns.leadLast, st.LastIndex)
 		}
-		ents, err := n.Entries(ns.leadLast, ns.leadLast+1)
-		if err != nil || len(ents) != 1 || ents[0].Term != ns.leadLastTerm || EntryHash(ents[0]) != ns.leadLastHash {
-			return violation(LeaderAppendOnly, now, "leader %d of term %d rewrote entry %d (was term %d)", st.ID, st.Term, ns.leadLast, ns.leadLastTerm)
+		// An entry the leader has since compacted is covered by its
+		// snapshot (checked against the committed entries); at the
+		// snapshot's index only the term is left to compare.
+		if ns.leadLast >= st.SnapIndex {
+			term, hash, hasHash, ok := entryAt(n, st, ns.leadLast)
+			if !ok || term != ns.leadLastTerm || (hasHash && ns.leadLastHashed && hash != ns.leadLastHash) {
+				return violation(LeaderAppendOnly, now, "leader %d of term %d rewrote entry %d (was term %d)", st.ID, st.Term, ns.leadLast, ns.leadLastTerm)
+			}
 		}
 	}
 	if ns.leadTerm != st.Term {
 		ns.leadTerm = st.Term
 		ns.lcChecked = 0 // a new leadership: check every committed entry
 	}
-	ns.leadLast, ns.leadLastTerm, ns.leadLastHash = st.LastIndex, st.LastTerm, 0
+	ns.leadLast, ns.leadLastTerm, ns.leadLastHash, ns.leadLastHashed = st.LastIndex, st.LastTerm, 0, false
 	if st.LastIndex > 0 {
-		ents, err := n.Entries(st.LastIndex, st.LastIndex+1)
-		if err != nil || len(ents) != 1 {
-			return violation(LeaderAppendOnly, now, "leader %d: cannot read its last entry %d: %v", st.ID, st.LastIndex, err)
+		_, hash, hasHash, ok := entryAt(n, st, st.LastIndex)
+		if !ok {
+			return violation(LeaderAppendOnly, now, "leader %d: cannot read its last entry %d", st.ID, st.LastIndex)
 		}
-		ns.leadLastHash = EntryHash(ents[0])
+		ns.leadLastHash, ns.leadLastHashed = hash, hasHash
 	}
 	return nil
 }
@@ -277,14 +356,23 @@ func (c *Checker) checkLeaderCompleteness(now int64, n NodeView, st raft.Status,
 	if ns.lcChecked >= total {
 		return nil
 	}
+	// The compacted prefix is present if the snapshot holds the committed
+	// entry at its index (then, by Log Matching, every one before it).
+	from := ns.lcChecked + 1
+	if st.SnapIndex >= from {
+		if err := c.checkCommittedAt(now, LeaderCompleteness, st.ID, st.SnapIndex, st.SnapTerm, "snapshot"); err != nil {
+			return err
+		}
+		from = min(st.SnapIndex, total) + 1
+	}
 	var ents []raft.Entry
-	if hi := min(total, st.LastIndex); hi > ns.lcChecked {
+	if hi := min(total, st.LastIndex); hi >= from {
 		var err error
-		if ents, err = n.Entries(ns.lcChecked+1, hi+1); err != nil {
-			return violation(LeaderCompleteness, now, "leader %d: cannot read entries %d..%d: %v", st.ID, ns.lcChecked+1, hi, err)
+		if ents, err = n.Entries(from, hi+1); err != nil {
+			return violation(LeaderCompleteness, now, "leader %d: cannot read entries %d..%d: %v", st.ID, from, hi, err)
 		}
 	}
-	for i := ns.lcChecked + 1; i <= total; i++ {
+	for i := from; i <= total; i++ {
 		f := c.committed[i-1]
 		if f.atTerm >= st.Term {
 			continue
@@ -292,7 +380,7 @@ func (c *Checker) checkLeaderCompleteness(now int64, n NodeView, st raft.Status,
 		if i > st.LastIndex {
 			return violation(LeaderCompleteness, now, "leader %d of term %d lacks committed entry (%d, t%d): its log ends at %d", st.ID, st.Term, i, f.term, st.LastIndex)
 		}
-		e := ents[i-ns.lcChecked-1]
+		e := ents[i-from]
 		if e.Term != f.term || EntryHash(e) != f.hash {
 			return violation(LeaderCompleteness, now, "leader %d of term %d has (%d, t%d) where (%d, t%d) is committed", st.ID, st.Term, i, e.Term, i, f.term)
 		}
@@ -306,10 +394,11 @@ func (c *Checker) checkLeaderCompleteness(now int64, n NodeView, st raft.Status,
 func (c *Checker) OnPersist(now int64, id raft.ID, truncateFrom uint64, ents []raft.Entry) error {
 	ns := c.node(id)
 	if truncateFrom != 0 {
-		if truncateFrom > uint64(len(ns.terms))+1 {
-			return violation(LogMatching, now, "node %d truncates from %d beyond its log end %d", id, truncateFrom, len(ns.terms))
+		last := ns.base + uint64(len(ns.terms))
+		if truncateFrom <= ns.base || truncateFrom > last+1 {
+			return violation(LogMatching, now, "node %d truncates from %d outside its log (%d, %d]", id, truncateFrom, ns.base, last)
 		}
-		ns.terms = ns.terms[:truncateFrom-1]
+		ns.terms = ns.terms[:truncateFrom-1-ns.base]
 	}
 	for _, e := range ents {
 		if err := c.registerLog(now, id, ns, e); err != nil {
@@ -322,10 +411,10 @@ func (c *Checker) OnPersist(now int64, id raft.ID, truncateFrom uint64, ents []r
 // registerLog appends e to the node's log mirror, checking it against every
 // entry seen with the same (index, term).
 func (c *Checker) registerLog(now int64, id raft.ID, ns *nodeState, e raft.Entry) error {
-	if want := uint64(len(ns.terms)) + 1; e.Index != want {
+	if want := ns.base + uint64(len(ns.terms)) + 1; e.Index != want {
 		return violation(LogMatching, now, "node %d appends index %d after index %d", id, e.Index, want-1)
 	}
-	var prevTerm uint64
+	prevTerm := ns.baseTerm
 	if k := len(ns.terms); k > 0 {
 		prevTerm = ns.terms[k-1]
 	}
@@ -356,8 +445,10 @@ func (c *Checker) OnApply(now int64, id raft.ID, ents []raft.Entry) error {
 			if f := c.applied[e.Index-1]; f.term != e.Term || f.hash != h {
 				return violation(StateMachineSafety, now, "node %d applied (%d, t%d) but node %d applied (%d, t%d)", id, e.Index, e.Term, f.node, e.Index, f.term)
 			}
-		} else {
+		} else if e.Index == uint64(len(c.applied))+1 {
 			c.applied = append(c.applied, fact{term: e.Term, hash: h, node: id})
+		} else {
+			return violation(StateMachineSafety, now, "node %d applied index %d beyond the known applied prefix %d", id, e.Index, len(c.applied))
 		}
 		ns.applied = e.Index
 	}
@@ -377,12 +468,103 @@ func (c *Checker) OnRestart(now int64, id raft.ID, rs raft.RestoredState) error 
 	ns.lifeTerm = rs.HardState.Term
 	ns.commit, ns.applied = 0, 0
 	ns.leadTerm, ns.lcChecked = 0, 0
+	ns.base, ns.baseTerm = 0, 0
 	ns.terms = ns.terms[:0]
+	if s := rs.Snapshot; s != nil {
+		// The state machine starts from the snapshot: applying goes on
+		// after its index.
+		if err := c.checkSnapshot(now, id, *s); err != nil {
+			return err
+		}
+		ns.base, ns.baseTerm, ns.applied = s.Index, s.Term, s.Index
+	}
 	for _, e := range rs.Entries {
 		if err := c.registerLog(now, id, ns, e); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// checkSnapshot checks a snapshot node id holds: its (index, term) is the
+// committed entry there, and its bytes equal every other snapshot seen at
+// that index (State Machine Safety: the codec is deterministic, so equal
+// states give equal bytes).
+func (c *Checker) checkSnapshot(now int64, id raft.ID, s raft.Snapshot) error {
+	if err := c.checkCommittedAt(now, StateMachineSafety, id, s.Index, s.Term, "snapshot"); err != nil {
+		return err
+	}
+	h := fnv.New64a()
+	h.Write(s.Data)
+	f := snapFact{term: s.Term, hash: h.Sum64(), node: id}
+	if seen, ok := c.snapHash[s.Index]; ok {
+		if seen.term != f.term || seen.hash != f.hash {
+			return violation(StateMachineSafety, now, "node %d's snapshot at index %d differs from node %d's (term %d vs %d, data hash %016x vs %016x)",
+				id, s.Index, seen.node, s.Term, seen.term, f.hash, seen.hash)
+		}
+		return nil
+	}
+	c.snapHash[s.Index] = f
+	return nil
+}
+
+// rebase moves a node's log mirror onto snapshot s (Fig. 13): the entries
+// after its index stay if the entry there has its term, otherwise none.
+func (ns *nodeState) rebase(s raft.Snapshot) {
+	last := ns.base + uint64(len(ns.terms))
+	t, ok := ns.baseTerm, s.Index == ns.base
+	if s.Index > ns.base && s.Index <= last {
+		t, ok = ns.terms[s.Index-ns.base-1], true
+	}
+	if ok && t == s.Term && s.Index >= ns.base {
+		ns.terms = append([]uint64(nil), ns.terms[s.Index-ns.base:]...)
+	} else {
+		ns.terms = ns.terms[:0]
+	}
+	ns.base, ns.baseTerm = s.Index, s.Term
+}
+
+// OnPersistSnapshot observes a snapshot installed from the leader that a
+// node hands to storage (a Ready's Snapshot), before the Ready's
+// TruncateFrom and Entries (OnPersist).
+func (c *Checker) OnPersistSnapshot(now int64, id raft.ID, s raft.Snapshot) error {
+	if err := c.checkSnapshot(now, id, s); err != nil {
+		return err
+	}
+	c.node(id).rebase(s)
+	return nil
+}
+
+// OnCompact observes a snapshot a node took of its own state machine
+// (raft.Node.Compact): the log entries it covers are dropped.
+func (c *Checker) OnCompact(now int64, id raft.ID, s raft.Snapshot) error {
+	ns := c.node(id)
+	if s.Index > ns.applied {
+		return violation(ApplyOrder, now, "node %d took a snapshot at %d but applied only %d", id, s.Index, ns.applied)
+	}
+	if err := c.checkSnapshot(now, id, s); err != nil {
+		return err
+	}
+	ns.rebase(s)
+	return nil
+}
+
+// OnRestore observes a node's state machine restored from snapshot s
+// during its lifetime (InstallSnapshot): the apply order continues after
+// s.Index, which must be above everything the node applied before;
+// restoring an older snapshot rolls the state machine back (P18). The
+// snapshot's index must also match what other nodes applied there.
+func (c *Checker) OnRestore(now int64, id raft.ID, s raft.Snapshot) error {
+	ns := c.node(id)
+	if s.Index <= ns.applied {
+		return violation(ApplyOrder, now, "node %d restored a snapshot at %d after applying %d (an older snapshot, P18)", id, s.Index, ns.applied)
+	}
+	if s.Index <= uint64(len(c.applied)) {
+		if f := c.applied[s.Index-1]; f.term != s.Term {
+			return violation(StateMachineSafety, now, "node %d restored a snapshot at (%d, t%d) but node %d applied (%d, t%d)", id, s.Index, s.Term, f.node, s.Index, f.term)
+		}
+	}
+	ns.applied = s.Index
 	return nil
 }
 

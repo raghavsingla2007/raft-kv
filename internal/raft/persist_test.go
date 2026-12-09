@@ -10,30 +10,77 @@ import (
 // would restart from after a crash.
 type durableState struct {
 	hs   HardState
-	ents []Entry
+	snap *Snapshot // nil: none
+	ents []Entry   // the entries after snap
+}
+
+func (d *durableState) base() (index, term uint64) {
+	if d.snap == nil {
+		return 0, 0
+	}
+	return d.snap.Index, d.snap.Term
+}
+
+func (d *durableState) lastIndex() uint64 {
+	b, _ := d.base()
+	return b + uint64(len(d.ents))
 }
 
 // persist applies rd's persistence obligations, as a driver does before
-// sending rd's messages (§4.2 of the plan, step 1).
+// sending rd's messages (§4.2 of the plan, step 1): the hard state, the
+// snapshot (keeping the entries after it only if the entry at its index
+// matches, Fig. 13), the truncation, the entries.
 func (d *durableState) persist(rd Ready) {
 	if rd.HardState != nil {
 		d.hs = *rd.HardState
 	}
+	if s := rd.Snapshot; s != nil {
+		d.installSnapshot(*s)
+	}
 	if rd.TruncateFrom != 0 {
-		d.ents = d.ents[:rd.TruncateFrom-1]
+		b, _ := d.base()
+		if rd.TruncateFrom <= d.lastIndex() {
+			d.ents = d.ents[:rd.TruncateFrom-1-b]
+		}
 	}
 	d.ents = append(d.ents, rd.Entries...)
 }
 
-// termAt returns the term of the durable entry at index i (0 for i = 0).
-func (d *durableState) termAt(i uint64) (uint64, bool) {
-	if i == 0 {
-		return 0, true
+func (d *durableState) installSnapshot(s Snapshot) {
+	b, _ := d.base()
+	if t, ok := d.termAt(s.Index); ok && t == s.Term && s.Index >= b {
+		d.ents = slices.Clone(d.ents[s.Index-b:])
+	} else {
+		d.ents = nil
 	}
-	if i > uint64(len(d.ents)) {
+	d.snap = &s
+}
+
+// compact records a snapshot the node took (Node.Compact): the covered
+// entries are dropped.
+func (d *durableState) compact(s Snapshot) { d.installSnapshot(s) }
+
+func (d *durableState) restored() RestoredState {
+	rs := RestoredState{HardState: d.hs, Entries: slices.Clone(d.ents)}
+	if d.snap != nil {
+		s := *d.snap
+		rs.Snapshot = &s
+	}
+	return rs
+}
+
+// termAt returns the term of the durable entry at index i (0 for i = 0),
+// including the snapshot's last included entry; ok is false beyond the
+// log and inside the compacted prefix.
+func (d *durableState) termAt(i uint64) (uint64, bool) {
+	b, bt := d.base()
+	switch {
+	case i == b:
+		return bt, true
+	case i < b || i > d.lastIndex():
 		return 0, false
 	}
-	return d.ents[i-1].Term, true
+	return d.ents[i-1-b].Term, true
 }
 
 // covers reports whether m may leave given what is durable (§4.5 of the
@@ -47,9 +94,16 @@ func (d *durableState) termAt(i uint64) (uint64, bool) {
 // the vote's own term ends a candidacy (the term has a leader).
 func (d *durableState) covers(m Message, logTerm func(uint64) (uint64, bool)) error {
 	fail := func(why string) error {
-		return fmt.Errorf("%v %d->%d term %d sent with durable %+v, last index %d: %s", m.Type, m.From, m.To, m.Term, d.hs, len(d.ents), why)
+		return fmt.Errorf("%v %d->%d term %d sent with durable %+v, last index %d: %s", m.Type, m.From, m.To, m.Term, d.hs, d.lastIndex(), why)
 	}
-	at := func(i, term uint64) bool { got, ok := d.termAt(i); return ok && got == term }
+	b, _ := d.base()
+	at := func(i, term uint64) bool {
+		if i < b {
+			return true // covered by the durable snapshot: committed
+		}
+		got, ok := d.termAt(i)
+		return ok && got == term
+	}
 	switch {
 	case d.hs.Term < m.Term:
 		return fail("term not durable (P2)")
@@ -72,10 +126,14 @@ func (d *durableState) covers(m Message, logTerm func(uint64) (uint64, bool)) er
 				return fail("sent entries not durable")
 			}
 		}
-	case m.Type == MsgAppResp && m.Success:
+	case m.Type == MsgAppResp && m.Success, m.Type == MsgSnapResp && m.MatchIndex > 0:
 		want, ok := logTerm(m.MatchIndex)
-		if !ok || !at(m.MatchIndex, want) {
+		if m.MatchIndex >= b && (!ok || !at(m.MatchIndex, want)) {
 			return fail("acknowledged entries not durable")
+		}
+	case m.Type == MsgSnap:
+		if b < m.Snapshot.Index && !at(m.Snapshot.Index, m.Snapshot.Term) {
+			return fail("sent snapshot not durable")
 		}
 	}
 	return nil
@@ -115,7 +173,7 @@ func TestPersist_DurableStateCoversCatchesViolations(t *testing.T) {
 // driver does after a crash.
 func restartFrom(t *testing.T, id ID, d *durableState) *Node {
 	t.Helper()
-	n, err := NewNode(testConfig(id, 3), RestoredState{HardState: d.hs, Entries: slices.Clone(d.ents)})
+	n, err := NewNode(testConfig(id, 3), d.restored())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +187,7 @@ func cycle(t *testing.T, n *Node, d *durableState) []Message {
 	rd := n.Ready()
 	d.persist(rd)
 	for _, m := range rd.Messages {
-		if err := d.covers(m, n.log.term); err != nil {
+		if err := d.covers(m, n.LogTerm); err != nil {
 			t.Fatal(err)
 		}
 	}

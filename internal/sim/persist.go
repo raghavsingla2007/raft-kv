@@ -12,8 +12,9 @@ import (
 // about the log state it depends on when it took the Ready.
 type outMsg struct {
 	m raft.Message
-	// matchTerm, for a successful MsgAppResp, is the term of the sender's
-	// entry at m.MatchIndex when the Ready was taken. In the message's own
+	// matchTerm, for a successful MsgAppResp or a MsgSnapResp, is the term
+	// of the sender's entry at m.MatchIndex when the Ready was taken (0 if
+	// it is inside the compacted prefix). In the message's own
 	// term that entry cannot change any more: a follower only truncates at
 	// a conflict with its leader, and the entries it acknowledged in a term
 	// match that term's leader.
@@ -31,11 +32,12 @@ func outMessages(rn *raft.Node, rd raft.Ready) []outMsg {
 	out := make([]outMsg, len(rd.Messages))
 	for i, m := range rd.Messages {
 		out[i].m = m
-		if m.Type == raft.MsgAppResp && m.Success && m.MatchIndex > 0 {
+		if (m.Type == raft.MsgAppResp && m.Success || m.Type == raft.MsgSnapResp) && m.MatchIndex > 0 {
 			// If the entry is gone, the node has moved to a higher term,
-			// which this Ready persists; the check then needs no term.
-			if ents, err := rn.Entries(m.MatchIndex, m.MatchIndex+1); err == nil {
-				out[i].matchTerm = ents[0].Term
+			// which this Ready persists, or compacted it; the check then
+			// needs no term.
+			if t, ok := rn.LogTerm(m.MatchIndex); ok {
+				out[i].matchTerm = t
 			}
 		}
 	}
@@ -119,7 +121,12 @@ func (c *persistChecker) check(st *storage.MemStorage, o outMsg) error {
 //   - Granted MsgVoteResp: the vote is durable (P1).
 //   - MsgApp: the durable entries at PrevLogIndex and at every carried
 //     index have the carried terms.
-//   - Successful MsgAppResp: the durable entry at MatchIndex has matchTerm.
+//   - Successful MsgAppResp and MsgSnapResp: the durable entry at
+//     MatchIndex has matchTerm.
+//   - MsgSnap: the snapshot it carries is durable.
+//
+// An index inside the durable snapshot's compacted prefix is covered: the
+// snapshot holds only applied, so committed and durable, entries.
 //
 // Content is checked first, so a violation names what was not durable;
 // then no sync may be pending at all.
@@ -208,18 +215,26 @@ func (c *persistChecker) content(st *storage.MemStorage, o outMsg) error {
 				return err
 			}
 		}
-	case raft.MsgAppResp:
-		if m.Success {
+	case raft.MsgAppResp, raft.MsgSnapResp:
+		if m.Success || m.Type == raft.MsgSnapResp && m.MatchIndex > 0 {
 			if err := durableAt(st, m, "acknowledged", m.MatchIndex, o.matchTerm); err != nil {
 				return err
 			}
+		}
+	case raft.MsgSnap:
+		if err := durableAt(st, m, "snapshot", m.Snapshot.Index, m.Snapshot.Term); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// durableAt checks that the durable log holds (index, term).
+// durableAt checks that the durable log holds (index, term); an index
+// inside the durable snapshot's compacted prefix is covered by it.
 func durableAt(st *storage.MemStorage, m raft.Message, what string, index, term uint64) error {
+	if si, _ := st.DurableSnapshot(); index < si {
+		return nil
+	}
 	got, ok := st.DurableTerm(index)
 	if !ok {
 		return persistViolation(m, "%s (%d, t%d) but only %d entries are durable", what, index, term, st.DurableLastIndex())

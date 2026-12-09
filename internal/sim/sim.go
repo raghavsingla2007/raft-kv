@@ -95,6 +95,13 @@ type Sim struct {
 	disk Latency
 	// maxEntries is the run's MaxEntriesPerMsg (0: the raft default).
 	maxEntries int
+	// snapThreshold is the run's snapshot threshold (0: no snapshots):
+	// a node compacts once it has applied that many entries since its
+	// last snapshot.
+	snapThreshold int
+	// snapStats counts the run's snapshots: taken by a node of its own
+	// state (compactions) and installed from a leader (InstallSnapshot).
+	snapStats SnapshotStats
 
 	inv     *invariants.Checker
 	persist *persistChecker
@@ -175,6 +182,9 @@ func New(cfg Config) (*Sim, error) {
 	if len(p.BatchSizes) > 0 {
 		s.maxEntries = p.BatchSizes[s.rng.IntN(len(p.BatchSizes))]
 	}
+	if p.SnapshotMax > 0 {
+		s.snapThreshold = int(uniform(s.rng, int64(p.SnapshotMin), int64(p.SnapshotMax)))
+	}
 	for i := range p.Nodes {
 		s.ids = append(s.ids, raft.ID(i+1))
 	}
@@ -228,6 +238,14 @@ func (s *Sim) start(i int) error {
 	nd.out = nil
 	nd.sm = s.knobs.newKV()
 	nd.applied = 0
+	if rs.Snapshot != nil {
+		// The state machine starts from the durable snapshot; entries
+		// after it are applied again as they commit.
+		if err := nd.sm.Restore(rs.Snapshot.Data); err != nil {
+			return fmt.Errorf("node %d: restore from its snapshot at %d: %w", nd.id, rs.Snapshot.Index, err)
+		}
+		nd.applied = rs.Snapshot.Index
+	}
 	nd.waiters = waiters{}
 	nd.reads = nil
 	s.schedule(&event{at: s.now + uniform(s.rng, 0, nd.tickMicros-1), kind: evTick, node: i, incarnation: nd.incarnation})
@@ -664,6 +682,12 @@ func (s *Sim) pump(i int) {
 			s.fail(fmt.Errorf("node %d: save: %w", nd.id, err))
 			return
 		}
+		if rd.Snapshot != nil {
+			if err := s.inv.OnPersistSnapshot(s.now, nd.id, *rd.Snapshot); err != nil {
+				s.fail(err)
+				return
+			}
+		}
 		if err := s.inv.OnPersist(s.now, nd.id, rd.TruncateFrom, rd.Entries); err != nil {
 			s.fail(err)
 			return
@@ -707,6 +731,24 @@ func (s *Sim) syncComplete(e *event) {
 	for _, o := range out {
 		s.send(o)
 	}
+	if snap := rd.Snapshot; snap != nil {
+		// InstallSnapshot: the state machine is replaced by the
+		// snapshot's, and applying continues after its index (§7).
+		if err := s.inv.OnRestore(s.now, nd.id, *snap); err != nil {
+			s.fail(err)
+			return
+		}
+		if err := nd.sm.Restore(snap.Data); err != nil {
+			s.fail(fmt.Errorf("node %d: restore from the snapshot at %d: %w", nd.id, snap.Index, err))
+			return
+		}
+		nd.applied = snap.Index
+		s.snapStats.Installed++
+		// Waiters at or below the snapshot can never see their entries
+		// applied here (only a follower installs a snapshot, and a
+		// follower has none, but the rule is the same).
+		s.answerAll(i, nd.waiters.onApply(snap.Index, 0, kv.Result{}))
+	}
 	if len(rd.CommittedEntries) > 0 {
 		if err := s.inv.OnApply(s.now, nd.id, rd.CommittedEntries); err != nil {
 			s.fail(err)
@@ -731,8 +773,55 @@ func (s *Sim) syncComplete(e *event) {
 		s.serveReads(i, rd.ReadStates)
 	}
 	nd.rn.Advance(rd)
+	s.maybeCompact(i)
 	s.check(e.node)
 	s.pump(e.node)
+}
+
+// SnapshotStats counts a run's snapshots.
+type SnapshotStats struct {
+	// Taken counts snapshots nodes took of their own state machines
+	// (compactions); Installed counts snapshots installed from a leader
+	// (InstallSnapshot).
+	Taken     int `json:"taken"`
+	Installed int `json:"installed"`
+}
+
+// Snapshots returns the run's snapshot counts.
+func (s *Sim) Snapshots() SnapshotStats { return s.snapStats }
+
+// SnapshotThreshold returns the run's snapshot threshold (0: none).
+func (s *Sim) SnapshotThreshold() int { return s.snapThreshold }
+
+// maybeCompact takes a snapshot of node i's state machine at its applied
+// index once it has applied snapThreshold entries since its last snapshot
+// (docs/PLAN.md §6), as the real server does between two Readies: the
+// snapshot is durable at once (MemStorage.Compact, which models the
+// server's snapshot file, written and fsynced before its next Ready) and
+// the node drops the log it covers.
+func (s *Sim) maybeCompact(i int) {
+	nd := s.nodes[i]
+	if s.snapThreshold == 0 || !nd.alive || nd.pending != nil || nd.st.HasPending() {
+		return
+	}
+	st := nd.rn.Status()
+	if nd.applied < st.SnapIndex+uint64(s.snapThreshold) || st.Applied != nd.applied {
+		return
+	}
+	if err := nd.rn.Compact(nd.applied, nd.sm.Snapshot()); err != nil {
+		s.fail(fmt.Errorf("node %d: %w", nd.id, err))
+		return
+	}
+	snap := nd.rn.Snapshot()
+	if err := nd.st.Compact(*snap); err != nil {
+		s.fail(fmt.Errorf("node %d: %w", nd.id, err))
+		return
+	}
+	if err := s.inv.OnCompact(s.now, nd.id, *snap); err != nil {
+		s.fail(err)
+		return
+	}
+	s.snapStats.Taken++
 }
 
 // check runs the invariant checks on node i after a step (docs/PLAN.md
@@ -802,6 +891,12 @@ func (s *Sim) record(e *event, node int, m *raft.Message) {
 			b = binary.LittleEndian.AppendUint64(b, v)
 		}
 		b = append(b, boolByte(m.VoteGranted), boolByte(m.Success))
+		// Only snapshot runs send MsgSnap; leaving it out otherwise keeps
+		// the traces of the other runs as they were.
+		if m.Snapshot != nil {
+			b = binary.LittleEndian.AppendUint64(b, m.Snapshot.Index)
+			b = binary.LittleEndian.AppendUint64(b, m.Snapshot.Term)
+		}
 		// Only ReadIndex runs set Context; leaving a zero out keeps the
 		// trace of a log-read run as it was before ReadIndex existed.
 		if m.Context != 0 {

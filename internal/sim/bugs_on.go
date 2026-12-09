@@ -22,6 +22,10 @@ type knobs struct {
 	// noDedup builds every node's state machine with the session table
 	// ignored (kv.UnsafeDisableDedup; pitfalls P14, P21).
 	noDedup bool
+	// snapNoSessions builds every node's state machine with snapshots
+	// that leave out the session table
+	// (kv.UnsafeSnapshotWithoutSessions; P14).
+	snapNoSessions bool
 	// fsyncOff releases a Ready's messages at Save, before its sync
 	// completes: the sim's fsync=off mode (P20).
 	fsyncOff bool
@@ -43,6 +47,8 @@ var knobTable = []struct {
 	{"NoDedup", func(k *knobs) { k.noDedup = true }},
 	{"FsyncOff", func(k *knobs) { k.fsyncOff = true }},
 	{"ReadIndexBeforeNoop", func(k *knobs) { k.raft.ReadIndexBeforeNoop = true }},
+	{"SnapshotWithoutSessions", func(k *knobs) { k.snapNoSessions = true }},
+	{"InstallOlderSnapshot", func(k *knobs) { k.raft.InstallOlderSnapshot = true }},
 }
 
 // KnobNames lists the injectable bugs of this build, in report order.
@@ -88,6 +94,9 @@ func (k knobs) newKV() *kv.StateMachine {
 	m := kv.New()
 	if k.noDedup {
 		kv.UnsafeDisableDedup(m)
+	}
+	if k.snapNoSessions {
+		kv.UnsafeSnapshotWithoutSessions(m)
 	}
 	return m
 }

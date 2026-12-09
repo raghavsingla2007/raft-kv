@@ -67,7 +67,8 @@ func TestHarnessCatches_StaleLocalRead_ReadIndex(t *testing.T) {
 // docs/PLAN.md §7.6, and an unknown knob is rejected.
 func TestHarnessKnobs_Names(t *testing.T) {
 	want := []string{"SkipVotePersist", "SkipTermPersist", "CommitOldTerm", "NaiveUpToDate", "AcceptStaleReplies",
-		"AlwaysTruncate", "StaleLocalRead", "NoDedup", "FsyncOff", "ReadIndexBeforeNoop"}
+		"AlwaysTruncate", "StaleLocalRead", "NoDedup", "FsyncOff", "ReadIndexBeforeNoop",
+		"SnapshotWithoutSessions", "InstallOlderSnapshot"}
 	if got := KnobNames(); !slices.Equal(got, want) {
 		t.Fatalf("KnobNames = %v, want %v", got, want)
 	}

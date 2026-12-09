@@ -103,6 +103,13 @@ type Profile struct {
 	BatchSizes []int
 	// ReadMode is how servers answer Gets ("" is ReadLog).
 	ReadMode ReadMode `json:",omitempty"`
+	// SnapshotMin..SnapshotMax, if SnapshotMax > 0, is the range each run
+	// draws its snapshot threshold from: a node takes a snapshot and
+	// compacts its log whenever it has applied that many entries since
+	// its last snapshot (docs/PLAN.md §6). 0 means no snapshots, and no
+	// draw (the runs of profiles without snapshots are unchanged).
+	SnapshotMin int `json:",omitempty"`
+	SnapshotMax int `json:",omitempty"`
 }
 
 // Validate checks the profile for consistency.
@@ -130,6 +137,9 @@ func (p Profile) Validate() error {
 	}
 	if p.ReadMode != "" && p.ReadMode != ReadLog && p.ReadMode != ReadIndex {
 		return fmt.Errorf("sim: profile %s: unknown ReadMode %q", p.Name, p.ReadMode)
+	}
+	if p.SnapshotMax < 0 || p.SnapshotMin < 0 || (p.SnapshotMax > 0 && (p.SnapshotMin < 1 || p.SnapshotMax < p.SnapshotMin)) {
+		return fmt.Errorf("sim: profile %s: need 1 <= SnapshotMin <= SnapshotMax, or SnapshotMax = 0", p.Name)
 	}
 	for _, b := range p.BatchSizes {
 		if b < 1 {

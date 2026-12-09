@@ -117,6 +117,12 @@ func (n *Node) bcastHeartbeat() {
 // entries marks the batch in flight and restarts its resend timer.
 func (n *Node) sendAppend(i int) {
 	pr := &n.prs[i]
+	if pr.next <= n.log.snapIndex {
+		// The entries the peer needs next are compacted: send the
+		// snapshot instead (§7).
+		n.sendSnapshot(i)
+		return
+	}
 	var ents []Entry
 	if hi := min(n.log.lastIndex(), pr.next-1+uint64(n.cfg.MaxEntriesPerMsg)); hi >= pr.next {
 		// A copy: the message may outlive a later truncation of our log
@@ -134,6 +140,14 @@ func (n *Node) sendEmptyAppend(i int) { n.sendAppendWith(i, nil) }
 
 func (n *Node) sendAppendWith(i int, ents []Entry) {
 	prev := n.prs[i].next - 1
+	if prev < n.log.snapIndex {
+		// Only a heartbeat to a peer waiting for a snapshot gets here
+		// (sendAppend sends the snapshot itself): it probes at the
+		// snapshot's index, the oldest position the leader still knows
+		// the term of. A reject of it does not answer the current probe
+		// and is ignored; a success means the peer has caught up.
+		prev = n.log.snapIndex
+	}
 	prevTerm, ok := n.log.term(prev)
 	if !ok {
 		panic(fmt.Sprintf("raft: invariant violated: no term for prevLogIndex %d (log [%d,%d])", prev, n.log.firstIndex(), n.log.lastIndex()))
@@ -147,6 +161,17 @@ func (n *Node) sendAppendWith(i int, ents []Entry) {
 		LeaderCommit: n.commit,
 		Context:      n.newestReadCtx(),
 	})
+}
+
+// sendSnapshot sends peer i the leader's newest snapshot (InstallSnapshot,
+// Fig. 13, in one message) and marks it in flight like a batch: until it
+// is acknowledged, heartbeats carry no entries, and it is sent again after
+// ResendTicks without a reply.
+func (n *Node) sendSnapshot(i int) {
+	pr := &n.prs[i]
+	s := *n.log.snapshot
+	pr.inflight, pr.inflightEnd, pr.inflightTicks = true, s.Index, 0
+	n.send(Message{Type: MsgSnap, To: n.peers[i], Snapshot: &s, Context: n.newestReadCtx()})
 }
 
 // sendToIdle sends new entries to every peer that has no batch in flight.
@@ -193,6 +218,25 @@ func (n *Node) handleApp(m Message) {
 	// resets the election timer.
 	n.resetElectionTimer()
 
+	prev, prevTerm, ents := m.PrevLogIndex, m.PrevLogTerm, m.Entries
+	if prev < n.log.snapIndex {
+		// The consistency point is inside our snapshot: the entries up to
+		// its index are committed, so they match the leader's (§5.4,
+		// Leader Completeness). Skip the part of the message the snapshot
+		// covers and check the rest from the snapshot's index on.
+		skip := n.log.snapIndex - prev
+		if uint64(len(ents)) >= skip {
+			if e := ents[skip-1]; e.Term != n.log.snapTerm {
+				panic(fmt.Sprintf("raft: invariant violated: node %d's snapshot covers (%d, t%d) but leader %d sent (%d, t%d)",
+					n.id, n.log.snapIndex, n.log.snapTerm, m.From, e.Index, e.Term))
+			}
+			ents = ents[skip:]
+		} else {
+			ents = nil
+		}
+		prev, prevTerm = n.log.snapIndex, n.log.snapTerm
+	}
+
 	// Fig. 2 AppendEntries rule 2: reject if the log has no entry at
 	// prevLogIndex whose term matches prevLogTerm. Heartbeats take the same
 	// check (pitfall P12).
@@ -200,16 +244,16 @@ func (n *Node) handleApp(m Message) {
 	// Fast backup (end of §5.3): the reject says where the leader should
 	// look next, so repairing a log takes one round trip per conflicting
 	// term instead of one per entry.
-	if m.PrevLogIndex > n.log.lastIndex() {
+	if prev > n.log.lastIndex() {
 		// Our log is too short: resume right after our last entry.
 		n.send(Message{Type: MsgAppResp, To: m.From, Success: false, RejectIndex: m.PrevLogIndex,
 			ConflictIndex: n.log.lastIndex() + 1, Context: m.Context})
 		return
 	}
-	if t, _ := n.log.term(m.PrevLogIndex); t != m.PrevLogTerm {
+	if t, _ := n.log.term(prev); t != prevTerm {
 		// Report the conflicting term and the first index we hold of it.
 		n.send(Message{Type: MsgAppResp, To: m.From, Success: false, RejectIndex: m.PrevLogIndex,
-			ConflictTerm: t, ConflictIndex: n.log.firstIndexOfTerm(t, m.PrevLogIndex), Context: m.Context})
+			ConflictTerm: t, ConflictIndex: n.log.firstIndexOfTerm(t, prev), Context: m.Context})
 		return
 	}
 
@@ -217,8 +261,7 @@ func (n *Node) handleApp(m Message) {
 	// entry that conflicts (same index, different term), then append what
 	// is new. Entries that already match are kept as they are, so a stale
 	// or reordered MsgApp can never shorten the log (pitfall P8).
-	ents := m.Entries
-	if n.cfg.Bugs.alwaysTruncate() && len(ents) > 0 && m.PrevLogIndex < n.log.lastIndex() {
+	if n.cfg.Bugs.alwaysTruncate() && len(ents) > 0 && prev < n.log.lastIndex() {
 		// raftbugs only: drop everything after PrevLogIndex (P8).
 		n.truncateAndAppend(ents)
 		ents = nil
@@ -245,6 +288,77 @@ func (n *Node) handleApp(m Message) {
 	// may not match the leader's (pitfall P7).
 	// Context echoes the request's ReadIndex context (§6.4 of the thesis).
 	n.send(Message{Type: MsgAppResp, To: m.From, Success: true, MatchIndex: lastNew, Context: m.Context})
+}
+
+// handleSnap processes a MsgSnap from the leader of the current term
+// (InstallSnapshot, Fig. 13, docs/PLAN.md §6). A snapshot at or below the
+// commit index is old (delayed, duplicated or resent after the follower
+// caught up): installing it would roll the state machine back, so it is
+// ignored and answered with the commit index (P18). Otherwise the
+// follower keeps the log after the snapshot's index if it holds that
+// entry with the snapshot's term (rule 6), else discards its log (rule
+// 7), and hands the snapshot to the driver in its next Ready, which
+// persists it and restores the state machine from it; the reply leaves
+// in that Ready, after the snapshot is durable.
+func (n *Node) handleSnap(m Message) {
+	switch n.role {
+	case RoleLeader:
+		panic(fmt.Sprintf("raft: invariant violated: node %d is leader of term %d and got MsgSnap from leader %d", n.id, n.term, m.From))
+	case RoleCandidate:
+		n.becomeFollower(m.Term, m.From)
+	}
+	n.lead = m.From
+	// Fig. 2, Followers rule 2 (and §7): the current leader resets the
+	// election timer.
+	n.resetElectionTimer()
+	s := *m.Snapshot
+	if s.Index <= n.commit {
+		if !n.cfg.Bugs.installOlderSnapshot() {
+			// P18: everything the snapshot holds is already committed
+			// here, and committed entries match the leader's.
+			n.send(Message{Type: MsgSnapResp, To: m.From, MatchIndex: n.commit, Context: m.Context})
+			return
+		}
+		// raftbugs only: install it anyway; commitIndex and the state
+		// machine go back to the snapshot (P18).
+		n.commit = s.Index
+	}
+	n.log.restore(s)
+	n.commit = max(n.commit, s.Index)
+	n.pendingSnap = &s
+	n.send(Message{Type: MsgSnapResp, To: m.From, MatchIndex: s.Index, Context: m.Context})
+}
+
+// handleSnapResp processes a MsgSnapResp of the current term: the
+// follower holds everything up to MatchIndex (its snapshot, or its commit
+// index if it ignored an old snapshot). Replies from earlier terms never
+// get here (stepTerm drops them, pitfall P7).
+func (n *Node) handleSnapResp(m Message) error {
+	if n.role != RoleLeader {
+		return nil
+	}
+	if m.Context != 0 {
+		n.readAck(m.From, m.Context)
+	}
+	if m.MatchIndex > n.log.lastIndex() {
+		return fmt.Errorf("raft: MsgSnapResp from %d acknowledges index %d beyond last index %d", m.From, m.MatchIndex, n.log.lastIndex())
+	}
+	i, _ := n.peerIndex(m.From)
+	pr := &n.prs[i]
+	if m.MatchIndex > pr.match {
+		pr.match = m.MatchIndex
+		pr.next = max(pr.next, pr.match+1)
+		pr.rejectResent = false
+		n.maybeCommit()
+	}
+	if !pr.inflight || pr.match < pr.inflightEnd {
+		return nil
+	}
+	pr.inflight = false
+	if pr.next <= n.log.lastIndex() {
+		n.sendAppend(i)
+	}
+	return nil
 }
 
 // truncateAndAppend replaces the log from ents[0].Index on with ents. A

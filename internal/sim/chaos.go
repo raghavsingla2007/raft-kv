@@ -272,10 +272,14 @@ type RunResult struct {
 	MaxEntriesPerMsg int `json:"max_entries_per_msg"`
 	// MaxPendingEvents is the run's peak event-queue length (the budget
 	// is MaxPendingEvents).
-	MaxPendingEvents int        `json:"max_pending_events"`
-	LinMicros        int64      `json:"lin_us"`
-	WallMicros       int64      `json:"wall_us"`
-	Faults           FaultStats `json:"faults"`
+	MaxPendingEvents int `json:"max_pending_events"`
+	// SnapshotThreshold is the run's snapshot threshold (0: none), and
+	// Snapshots counts the snapshots taken and installed.
+	SnapshotThreshold int           `json:"snapshot_threshold,omitempty"`
+	Snapshots         SnapshotStats `json:"snapshots"`
+	LinMicros         int64         `json:"lin_us"`
+	WallMicros        int64         `json:"wall_us"`
+	Faults            FaultStats    `json:"faults"`
 
 	lin *lincheck.Result
 }
@@ -362,6 +366,8 @@ func RunChaos(o RunOptions) (res RunResult, err error) {
 			res.Steps = s.steps
 			res.TraceHash = s.TraceHash()
 			res.MaxPendingEvents = s.maxQueue
+			res.SnapshotThreshold = s.snapThreshold
+			res.Snapshots = s.snapStats
 		}
 		res.WallMicros = time.Since(start).Microseconds()
 	}()

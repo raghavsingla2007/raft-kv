@@ -153,12 +153,15 @@ type Message struct {
 	ConflictTerm  uint64
 	RejectIndex   uint64
 
-	// MsgSnap.
+	// MsgSnap: the leader's whole snapshot, in one message (Fig. 13
+	// without offset/done, docs/PLAN.md §6). A MsgSnapResp acknowledges it
+	// in MatchIndex: the snapshot's index, or the follower's commit index
+	// if it ignored a snapshot it no longer needed (P18).
 	Snapshot *Snapshot
 
-	// Context links a MsgApp to the ReadIndex requests it confirms: the
-	// leader sets it to the context number of its newest pending read
-	// (0 if none) and the follower echoes it in its MsgAppResp
+	// Context links a MsgApp (or MsgSnap) to the ReadIndex requests it
+	// confirms: the leader sets it to the context number of its newest
+	// pending read (0 if none) and the follower echoes it in its reply
 	// (ReadIndex, [Thesis] §6.4).
 	Context uint64
 }
@@ -234,6 +237,10 @@ type Status struct {
 	Applied   uint64
 	LastIndex uint64
 	LastTerm  uint64
+	// SnapIndex and SnapTerm are the newest snapshot's last included
+	// index and term (0 if none): the log holds only entries after it.
+	SnapIndex uint64
+	SnapTerm  uint64
 }
 
 // NotLeaderError is returned by Propose on a node that is not the leader.

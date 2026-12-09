@@ -354,3 +354,36 @@ func TestStart_CopiesTheValue(t *testing.T) {
 		t.Fatalf("request value %q changed with the caller's slice", got)
 	}
 }
+
+// TestRegression_BackoffShiftOverflow: BackoffMin << failures overflowed
+// int64 after about 50 failures in a row, which made the delay negative
+// and Rand.IntN panic. A client with a 5 ms backoff (the failover
+// writer of docs/PLAN.md §8) reaches that within one election, answered
+// NotLeader without a hint every few milliseconds (found by the
+// real-cluster failover test, task 6.3). The delay must stay within
+// [d/2, d] for any number of failures, with small and default bounds.
+func TestRegression_BackoffShiftOverflow(t *testing.T) {
+	for _, tt := range []struct{ min, max int64 }{{5_000, 5_000}, {1, 3}, {DefaultBackoffMin, DefaultBackoffMax}} {
+		c, err := New(Config{ClientID: clientID, Servers: []ServerID{1, 2, 3}, AttemptTimeout: attemptTO, OpTimeout: 1 << 50,
+			BackoffMin: tt.min, BackoffMax: tt.max, Rand: rand.New(rand.NewPCG(5, 6))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		acts, _ := c.Start(0, putKV)
+		var now int64
+		for n := range 200 {
+			s := acts[len(acts)-2].(*Send)
+			acts = c.OnResponse(now, s.Attempt, notLeader(0))
+			bt := acts[0].(*SetTimer)
+			d := tt.max
+			if n < 62 && tt.min<<n < tt.max && tt.min<<n > 0 {
+				d = tt.min << n
+			}
+			if delay := bt.At - now; delay < d/2 || delay > d {
+				t.Fatalf("backoff [%d, %d], failure %d: delay %d outside [%d, %d]", tt.min, tt.max, n+1, delay, d/2, d)
+			}
+			now = bt.At
+			acts = c.OnTimer(now, bt.Timer)
+		}
+	}
+}

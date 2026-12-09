@@ -362,9 +362,14 @@ func (c *Client) backoff(now int64) []Action {
 	cur.attempt = 0
 	cur.redirects = 0
 	c.leader = (c.leader + 1) % len(c.cfg.Servers)
+	// d = min(BackoffMax, BackoffMin * 2^failures), without overflow: the
+	// shift happens only while its result stays at or below BackoffMax.
+	// (Shifting first overflowed int64 after about 50 failures in a row,
+	// which a small backoff reaches within one election, and made the
+	// delay negative.)
 	d := c.cfg.BackoffMax
-	if cur.failures < 62 {
-		d = min(c.cfg.BackoffMax, c.cfg.BackoffMin<<cur.failures)
+	if cur.failures < 63 && c.cfg.BackoffMin <= c.cfg.BackoffMax>>cur.failures {
+		d = c.cfg.BackoffMin << cur.failures
 	}
 	cur.failures++
 	delay := d/2 + int64(c.cfg.Rand.IntN(int(d-d/2)+1))

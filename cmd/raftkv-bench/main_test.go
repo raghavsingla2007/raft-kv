@@ -263,3 +263,38 @@ func TestMain(m *testing.M) {
 	}
 	os.Exit(code)
 }
+
+// TestFailover_ShortRun: two trials against a 3-process cluster; each
+// kills the leader, sees a leader of a higher term and an acknowledged
+// write from another node, and restarts the killed node.
+func TestFailover_ShortRun(t *testing.T) {
+	if testing.Short() {
+		t.Skip("server processes; runs without -short")
+	}
+	out := filepath.Join(t.TempDir(), "f.json")
+	var stdout, stderr bytes.Buffer
+	args := []string{"failover", "-cluster-bin", buildServer(t), "-nodes", "3", "-trials", "2", "-settle-load", "0", "-out", out}
+	if code := run(args, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d\n%s\n%s", code, &stdout, &stderr)
+	}
+	var r failoverResult
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.Kind != "failover" || r.Trials != 2 || r.OK != 2 || len(r.Samples) != 2 || len(r.ElectionsPerTrial) != 2 {
+		t.Fatalf("result: %+v", r)
+	}
+	for _, s := range r.Samples {
+		// The election timeout is at least 150 ms (15 ticks of 10 ms).
+		if s.ElectionMs < 100 || s.FailoverMs < 100 || s.TermAfter <= s.TermBefore || s.Elections < 1 || s.RecoverMs < 0 {
+			t.Fatalf("trial %+v", s)
+		}
+	}
+	if r.ElectionMs.N != 2 || r.FailoverMs.Max < r.FailoverMs.Median || len(r.Env.ServerRSSMB) != 3 {
+		t.Fatalf("distributions %+v %+v, rss %v", r.ElectionMs, r.FailoverMs, r.Env.ServerRSSMB)
+	}
+}

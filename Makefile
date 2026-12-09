@@ -2,10 +2,11 @@
 
 GO ?= go
 SEEDS ?= 1000
+TRIALS ?= 30
 PROFILE ?= chaos
 DATE ?= $(shell date +%Y-%m-%d)
 
-.PHONY: check test lint purity chaos-smoke chaos harness-selftest test-count verify-results proto proto-check bench
+.PHONY: check test lint purity chaos-smoke chaos harness-selftest test-count verify-results proto proto-check bench failover sim-failover
 
 ## check: run the full check suite (see CLAUDE.md)
 check:
@@ -55,6 +56,21 @@ verify-results:
 ## FSYNC=off (UNSAFE), WARMUP, DURATION and REPS override the defaults.
 bench:
 	WORKLOAD="$(WORKLOAD)" CLIENTS="$(CLIENTS)" FSYNC="$(or $(FSYNC),on)" ./scripts/bench.sh
+
+## failover: kill the leader of a 5-process localhost cluster TRIALS times
+## (default 30) and measure election and unavailability (docs/PLAN.md §8);
+## writes bench/results/<date>-failover.json
+failover:
+	mkdir -p bin
+	$(GO) build -o bin/raftkv-server ./cmd/raftkv-server
+	$(GO) build -o bin/raftkv-bench ./cmd/raftkv-bench
+	bin/raftkv-bench failover -cluster-bin bin/raftkv-server -nodes 5 -trials $(TRIALS) -out bench/results/$(DATE)-failover.json
+
+## sim-failover: the same measurement in the simulator's virtual time,
+## e.g. `make sim-failover SEEDS=10000` ("simulated; no fsync/CPU cost");
+## writes bench/results/<date>-sim-failover.json
+sim-failover:
+	$(GO) run ./cmd/raftkv-sim -failover -seeds 1-$(SEEDS) -out bench/results/$(DATE)-sim-failover.json
 
 ## proto: regenerate proto/raftkv/v1/*.pb.go with the generators pinned in
 ## proto/VERSION (needs protoc; the generated files are committed, D2)

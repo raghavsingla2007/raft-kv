@@ -76,3 +76,30 @@ func NearestRank[T any](sorted []T, p float64) T {
 }
 
 func micros(d time.Duration) float64 { return float64(d.Nanoseconds()) / 1e3 }
+
+// Distribution summarizes a set of measurements (for example failover
+// times in milliseconds) with exact nearest-rank percentiles.
+type Distribution struct {
+	N      int     `json:"n"`
+	Min    float64 `json:"min"`
+	Mean   float64 `json:"mean"`
+	Median float64 `json:"median"`
+	P90    float64 `json:"p90"`
+	P99    float64 `json:"p99"`
+	Max    float64 `json:"max"`
+}
+
+// Distribute computes the distribution of vals (zero for none).
+func Distribute(vals []float64) Distribution {
+	if len(vals) == 0 {
+		return Distribution{}
+	}
+	s := slices.Clone(vals)
+	slices.Sort(s)
+	var sum float64
+	for _, v := range s {
+		sum += v
+	}
+	return Distribution{N: len(s), Min: s[0], Mean: sum / float64(len(s)), Median: NearestRank(s, 50),
+		P90: NearestRank(s, 90), P99: NearestRank(s, 99), Max: s[len(s)-1]}
+}

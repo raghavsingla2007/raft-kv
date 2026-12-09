@@ -14,6 +14,7 @@ import (
 	"io"
 	"math/rand/v2"
 
+	"github.com/raghavsingla2007/raft-kv/internal/client/clientsm"
 	"github.com/raghavsingla2007/raft-kv/internal/kv"
 	"github.com/raghavsingla2007/raft-kv/internal/raft"
 	"github.com/raghavsingla2007/raft-kv/internal/sim/invariants"
@@ -100,6 +101,9 @@ type Sim struct {
 	// running node, with the recipient's status just before it steps it.
 	onDeliver func(now int64, m raft.Message, to raft.Status)
 	onApply   func(now int64, id raft.ID, ents []raft.Entry)
+	// onClientOK, if set, sees every client operation that completes
+	// successfully, with the node whose reply completed it.
+	onClientOK func(now int64, client int, from raft.ID)
 
 	clients    []*simClient
 	work       Workload
@@ -607,7 +611,15 @@ func (s *Sim) process(e *event) {
 	case evClientResp:
 		s.record(e, -1, nil)
 		c := s.clients[e.client]
-		s.clientActions(c, c.sm.OnResponse(s.now, e.cresp.attempt, e.cresp.resp))
+		acts := c.sm.OnResponse(s.now, e.cresp.attempt, e.cresp.resp)
+		if s.onClientOK != nil {
+			for _, a := range acts {
+				if cp, ok := a.(*clientsm.Complete); ok && cp.Outcome == clientsm.OutcomeOK {
+					s.onClientOK(s.now, e.client, raft.ID(e.cresp.from+1))
+				}
+			}
+		}
+		s.clientActions(c, acts)
 	case evClientReq:
 		nd := s.nodes[e.node]
 		if nd.alive && s.deferIfPaused(e.node, e) {
@@ -670,7 +682,8 @@ func (s *Sim) pump(i int) {
 // durable, and only now are its messages released, its committed entries
 // applied and Advance called (docs/PLAN.md §4.2).
 func (s *Sim) syncComplete(e *event) {
-	nd := s.nodes[e.node]
+	i := e.node
+	nd := s.nodes[i]
 	if !nd.alive || e.incarnation != nd.incarnation || nd.pending == nil {
 		return // the node crashed after Save: the Ready never completes
 	}
@@ -701,7 +714,7 @@ func (s *Sim) syncComplete(e *event) {
 				}
 			}
 			nd.applied = e.Index
-			s.answerAll(nd.waiters.onApply(e.Index, e.Term, res))
+			s.answerAll(i, nd.waiters.onApply(e.Index, e.Term, res))
 		}
 		if s.onApply != nil {
 			s.onApply(s.now, nd.id, rd.CommittedEntries)
@@ -722,7 +735,7 @@ func (s *Sim) check(i int) {
 	}
 	if nd.waiters.len() > 0 {
 		if st := nd.rn.Status(); st.Role != raft.RoleLeader || st.Term != nd.waiters.term {
-			s.answerAll(nd.waiters.failAll())
+			s.answerAll(i, nd.waiters.failAll())
 		}
 	}
 }

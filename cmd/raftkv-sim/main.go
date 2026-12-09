@@ -4,6 +4,7 @@
 //	raftkv-sim -seed 8231 -profile chaos          # one run, in process
 //	raftkv-sim -seeds 1-1000 -profile chaos -out results.json
 //	raftkv-sim -selftest -seeds 1-50 -out selftest.json   # -tags raftbugs
+//	raftkv-sim -failover -seeds 1-10000 -out sim-failover.json
 //
 // With -seeds, the runs go to a pool of worker processes (one per core by
 // default); each run is still single-threaded and deterministic. Every run
@@ -46,6 +47,7 @@ type options struct {
 	knob       string
 	e2eOnly    bool
 	selftest   bool
+	failover   bool
 	profiles   string
 	knobs      string
 	workers    int
@@ -67,6 +69,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs.StringVar(&o.knob, "knob", "", "inject one bug (raftbugs build): "+strings.Join(sim.KnobNames(), ", "))
 	fs.BoolVar(&o.e2eOnly, "end-to-end-only", false, "turn off the driver-level checks (PersistenceOrdering, VoteUpToDate); invariants and Porcupine still run")
 	fs.BoolVar(&o.selftest, "selftest", false, "run the harness self-test over -seeds (raftbugs build)")
+	fs.BoolVar(&o.failover, "failover", false, "measure simulated failover over -seeds (docs/PLAN.md §8; -profile is ignored)")
 	fs.StringVar(&o.profiles, "profiles", "chaos,dup-heavy", "generic profiles of the -selftest")
 	fs.StringVar(&o.knobs, "knobs", "", "knobs of the -selftest, comma-separated (empty: all)")
 	fs.IntVar(&o.workers, "j", runtime.NumCPU(), "worker processes for -seeds")
@@ -87,6 +90,9 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	}
 	if o.selftest && (o.seeds == "" || o.knob != "" || o.e2eOnly) {
 		return o, errors.New("-selftest needs -seeds and no -knob or -end-to-end-only (it runs both modes)")
+	}
+	if o.failover && (o.seeds == "" || o.selftest || o.knob != "") {
+		return o, errors.New("-failover needs -seeds and no -selftest or -knob")
 	}
 	if o.workers < 1 {
 		return o, errors.New("-j must be at least 1")
@@ -114,6 +120,14 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	src := bench.SourceInfo()
 	o.source = src.Short()
+	if o.failover {
+		lo, hi, err := parseSeeds(o.seeds)
+		if err != nil {
+			fmt.Fprintln(stderr, "raftkv-sim:", err)
+			return 2
+		}
+		return runSimFailover(o, src, lo, hi, args, stdout, stderr)
+	}
 	if o.selftest {
 		lo, hi, err := parseSeeds(o.seeds)
 		if err != nil {

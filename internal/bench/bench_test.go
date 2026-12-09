@@ -186,3 +186,13 @@ func TestReadNoise_ThisHost(t *testing.T) {
 		t.Fatalf("RSS of a missing process = %v, want -1", rss)
 	}
 }
+
+func TestDistribute(t *testing.T) {
+	d := Distribute([]float64{5, 1, 4, 2, 3})
+	if d != (Distribution{N: 5, Min: 1, Mean: 3, Median: 3, P90: 5, P99: 5, Max: 5}) {
+		t.Fatalf("%+v", d)
+	}
+	if Distribute(nil) != (Distribution{}) {
+		t.Fatal("empty: want zero")
+	}
+}

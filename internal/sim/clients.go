@@ -60,6 +60,9 @@ type Workload struct {
 	ReadOnlyClients int
 	// AttemptTimeout and OpTimeout configure clientsm (0 = its defaults).
 	AttemptTimeout, OpTimeout int64
+	// BackoffMin and BackoffMax bound clientsm's backoff (0 = its
+	// defaults).
+	BackoffMin, BackoffMax int64
 }
 
 func (w Workload) validate() error {
@@ -105,6 +108,10 @@ type clientReq struct {
 type clientResp struct {
 	attempt uint64
 	resp    clientsm.Response
+	// from is the position of the node that sent the reply. It is not
+	// part of the trace hash; the failover measurement uses it to ignore
+	// an acknowledgment the killed leader sent before it died.
+	from int
 }
 
 // AddClients adds w.Clients simulated clients. Each gets a random 64-bit
@@ -135,6 +142,8 @@ func (s *Sim) AddClients(w Workload) error {
 			Servers:        servers,
 			AttemptTimeout: w.AttemptTimeout,
 			OpTimeout:      w.OpTimeout,
+			BackoffMin:     w.BackoffMin,
+			BackoffMax:     w.BackoffMax,
 			Rand:           rand.New(rand.NewPCG(s.rng.Uint64(), s.rng.Uint64())),
 		})
 		if err != nil {
@@ -317,7 +326,7 @@ func (s *Sim) serveClient(i int, r *clientReq) {
 	nd := s.nodes[i]
 	if s.knobs.serveLocalGets() && r.req.Op.Kind == clientsm.Get && nd.rn.Status().Role == raft.RoleLeader {
 		v, found := nd.sm.Read(r.req.Op.Key)
-		s.replyClient(r.client, r.attempt, clientsm.Response{Status: clientsm.StatusOK, Value: v, Found: found})
+		s.replyClient(i, r.client, r.attempt, clientsm.Response{Status: clientsm.StatusOK, Value: v, Found: found})
 		return
 	}
 	cmd := kv.Command{ClientID: r.req.ClientID, Seq: r.req.Seq, Op: kvOp(r.req.Op.Kind), Key: r.req.Op.Key, Value: r.req.Op.Value}
@@ -327,7 +336,7 @@ func (s *Sim) serveClient(i int, r *clientReq) {
 		if nl, ok := err.(*raft.NotLeaderError); ok {
 			resp = clientsm.Response{Status: clientsm.StatusNotLeader, LeaderHint: clientsm.ServerID(nl.LeaderHint)}
 		}
-		s.replyClient(r.client, r.attempt, resp)
+		s.replyClient(i, r.client, r.attempt, resp)
 		return
 	}
 	nd.waiters.add(waiter{index: idx, term: term, client: r.client, attempt: r.attempt})
@@ -335,11 +344,11 @@ func (s *Sim) serveClient(i int, r *clientReq) {
 	s.pump(i)
 }
 
-// replyClient sends a reply to a client through SimNet.
-func (s *Sim) replyClient(client int, attempt uint64, resp clientsm.Response) {
+// replyClient sends node i's reply to a client through SimNet.
+func (s *Sim) replyClient(i, client int, attempt uint64, resp clientsm.Response) {
 	for _, d := range s.planClientMsg() {
 		s.schedule(&event{at: s.now + d, kind: evClientResp, client: client,
-			cresp: &clientResp{attempt: attempt, resp: resp}})
+			cresp: &clientResp{attempt: attempt, resp: resp, from: i}})
 	}
 }
 
@@ -363,10 +372,10 @@ func (s *Sim) planClientMsg() []int64 {
 	return ds
 }
 
-// answerAll sends the answers owed to waiters.
-func (s *Sim) answerAll(as []answer) {
+// answerAll sends the answers node i owes to its waiters.
+func (s *Sim) answerAll(i int, as []answer) {
 	for _, a := range as {
-		s.replyClient(a.w.client, a.w.attempt, a.resp)
+		s.replyClient(i, a.w.client, a.w.attempt, a.resp)
 	}
 }
 

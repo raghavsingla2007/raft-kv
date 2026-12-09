@@ -218,3 +218,35 @@ func TestEvalKnob_StormIsNotACatch(t *testing.T) {
 		t.Fatalf("first seed %d rate %v, want 2 and 0.4", pr.FirstSeed, pr.Rate)
 	}
 }
+
+// TestRun_SimFailover: -failover runs the simulated failover over a seed
+// range and writes the distributions and every sample.
+func TestRun_SimFailover(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "f.json")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"-failover", "-seeds", "1-20", "-out", out}, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d\n%s\n%s", code, &stdout, &stderr)
+	}
+	var rep simFailoverReport
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Kind != "sim-failover" || rep.Label != "simulated; no fsync/CPU cost" || rep.Runs != 20 || rep.OK != 20 || len(rep.Samples) != 20 {
+		t.Fatalf("report: %+v", rep)
+	}
+	if rep.ElectionMs.N != 20 || rep.FailoverMs.Median <= 0 || rep.Config.Cluster.ElectionTicks != 15 {
+		t.Fatalf("distributions %+v %+v config %+v", rep.ElectionMs, rep.FailoverMs, rep.Config)
+	}
+	for i, s := range rep.Samples {
+		if s.Seed != uint64(i+1) {
+			t.Fatalf("sample %d has seed %d", i, s.Seed)
+		}
+	}
+	if code := run([]string{"-failover", "-seed", "3"}, nil, &stdout, &stderr); code != 2 {
+		t.Fatalf("-failover with -seed: exit %d, want 2", code)
+	}
+}

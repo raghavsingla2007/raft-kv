@@ -71,6 +71,7 @@ Requirements:
 - Results files record hardware (CPU, cores, RAM, OS), Go version, the source tree hash (`source_tree`: the git tree of the working tree with `bench/results/` left out; the verifiable reference), git commit plus dirty flag (extra information), full configuration (including fsync on/off) and the date.
 - Every number in the README or on the resume must come from a results file that passes `make verify-results FILE=<file>`, i.e. whose `source_tree` equals the tree of a commit (with `bench/results/` left out).
 - When a measurement is weak (localhost, small N, a single laptop, fsync off), say so next to the number.
+- Benchmark and failover results carry a `noisy` flag set by the preflight: swap used over 1 GB, a 1-minute load average over half the core count, or Docker or a VM running at the start of the run make it `"noisy": true`, with the reasons in `noisy_reasons`. **A noisy result may not be used for README headline numbers**; anywhere else it is quoted only with "noisy" and its reasons next to it.
 - Plan-time runtime figures are labelled as estimates until replaced by measurements.
 - A Porcupine timeout is UNKNOWN, never a pass. Chaos results are reported per category.
 

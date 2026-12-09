@@ -88,8 +88,12 @@ func TestClient_RedirectsToTheHintedLeader(t *testing.T) {
 	}}
 	leader := &fakeKV{answer: func(int, *pb.KVRequest) *pb.KVResponse { return ok("", false) }}
 	c := newClient(t, Config{Servers: map[clientsm.ServerID]string{1: serve(t, follower), 2: serve(t, leader)}})
-	if err := c.Put(context.Background(), "k", []byte("v")); err != nil {
+	res, err := c.Do(context.Background(), clientsm.Op{Kind: clientsm.Put, Key: "k", Value: []byte("v")})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if res.Attempts != 2 || res.Server != 2 {
+		t.Fatalf("result: %d attempts, answered by %d; want 2 attempts answered by the leader 2", res.Attempts, res.Server)
 	}
 	f, l := follower.requests(), leader.requests()
 	if len(f) != 1 || len(l) != 1 {
@@ -115,9 +119,9 @@ func TestClient_RetriesWithTheSameSeq(t *testing.T) {
 		return ok("val", true)
 	}}
 	c := newClient(t, Config{Servers: map[clientsm.ServerID]string{1: serve(t, srv)}})
-	v, found, err := c.Get(context.Background(), "k")
-	if err != nil || !found || string(v) != "val" {
-		t.Fatalf("Get = %q %v %v", v, found, err)
+	res, err := c.Do(context.Background(), clientsm.Op{Kind: clientsm.Get, Key: "k"})
+	if err != nil || !res.Found || string(res.Value) != "val" || res.Attempts != 3 || res.Server != 1 {
+		t.Fatalf("Get = %+v %v, want val found after 3 attempts at server 1", res, err)
 	}
 	if existed, err := c.Delete(context.Background(), "k"); err != nil || !existed {
 		t.Fatalf("Delete = %v %v", existed, err)

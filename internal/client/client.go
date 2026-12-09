@@ -44,6 +44,11 @@ type Result struct {
 	Value []byte
 	// Found: Get - the key holds a value; Delete - the key existed.
 	Found bool
+	// Attempts counts the attempts the operation took (1 without a retry
+	// or redirect); benchmarks report Attempts-1 as retries.
+	Attempts int
+	// Server is the server whose answer completed the operation.
+	Server clientsm.ServerID
 }
 
 // UnknownError reports an operation whose deadline expired before any
@@ -205,10 +210,14 @@ func (c *Client) Do(ctx context.Context, op clientsm.Op) (Result, error) {
 	}
 	deadline := dt.Timer
 	st := &UnknownError{Op: op}
-	mine := map[uint64]bool{} // attempts of this operation, for the counts
+	// mine maps the attempts of this operation to their servers, for the
+	// counts and Result.Server.
+	mine := map[uint64]clientsm.ServerID{}
+	var answered clientsm.ServerID // the server of the last reply handled
 	for {
 		if done, res, ok := c.carryOut(acts, st, mine); done {
 			if ok {
+				res.Attempts, res.Server = st.Attempts, answered
 				return res, nil
 			}
 			return Result{}, st
@@ -219,7 +228,9 @@ func (c *Client) Do(ctx context.Context, op clientsm.Op) (Result, error) {
 				acts = c.sm.OnTimer(c.now(), ev.timer)
 				continue
 			}
-			if mine[ev.attempt] {
+			answered = 0
+			if srv, ok := mine[ev.attempt]; ok {
+				answered = srv
 				if ev.err != nil {
 					st.Unreachable++
 					st.LastErr = ev.err
@@ -241,12 +252,12 @@ func (c *Client) Do(ctx context.Context, op clientsm.Op) (Result, error) {
 
 // carryOut performs the state machine's actions. done reports a Complete
 // action, with its result and whether it succeeded.
-func (c *Client) carryOut(acts []clientsm.Action, st *UnknownError, mine map[uint64]bool) (done bool, res Result, ok bool) {
+func (c *Client) carryOut(acts []clientsm.Action, st *UnknownError, mine map[uint64]clientsm.ServerID) (done bool, res Result, ok bool) {
 	for _, a := range acts {
 		switch a := a.(type) {
 		case *clientsm.Send:
 			st.Attempts++
-			mine[a.Attempt] = true
+			mine[a.Attempt] = a.Server
 			c.send(a)
 		case *clientsm.SetTimer:
 			id := a.Timer

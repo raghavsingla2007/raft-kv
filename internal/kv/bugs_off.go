@@ -7,4 +7,5 @@ package kv
 // below is a constant the compiler removes.
 type knobs struct{}
 
-func (knobs) dedupDisabled() bool { return false }
+func (knobs) dedupDisabled() bool           { return false }
+func (knobs) snapshotWithoutSessions() bool { return false }

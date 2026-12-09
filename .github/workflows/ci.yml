@@ -40,3 +40,10 @@ jobs:
 
       - name: Test counts
         run: make test-count
+
+      # The demo image builds (docs/PLAN.md §10, task 6.7); nothing is pushed.
+      - name: Docker compose file is valid
+        run: docker compose -f deploy/docker-compose.yml config --quiet
+
+      - name: Docker build (no push)
+        run: docker build -f deploy/Dockerfile -t raftkv:ci .

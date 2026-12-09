@@ -1,0 +1,7 @@
+# Only the sources go into the image build context (deploy/Dockerfile).
+.git
+bin
+chaos-failures
+bench/results
+*.trace
+*.test

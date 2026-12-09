@@ -1,0 +1,262 @@
+{
+  "schema": 1,
+  "kind": "benchmark",
+  "date": "2026-12-09T02:07:27+05:30",
+  "command": "raftkv-bench run -cluster-bin bin/raftkv-server -nodes 5 -fsync=true -workload mixed -clients 64 -warmup 10s -duration 30s -reps 3 -out-dir bench/results",
+  "source": {
+    "source_tree": "f54821f7035fa45c1085cca2c25fc0b8ac024ae3",
+    "git_commit": "cd3a5d3fc5e2fda0b971e21a98f46f5a6eb05eb2",
+    "git_dirty": true
+  },
+  "host": {
+    "cpu": "Apple M2",
+    "cores": 8,
+    "ram_gb": 8,
+    "os": "macOS 26.5.2",
+    "go": "go1.27.4"
+  },
+  "config": {
+    "nodes": 5,
+    "tick_ms": 10,
+    "election_ticks": 15,
+    "heartbeat_ticks": 1,
+    "fsync": true,
+    "max_entries_per_msg": 256,
+    "max_inflight_msgs": 1,
+    "snapshots": "not implemented (chunk 7)",
+    "read_mode": "log",
+    "request_timeout_ms": 2000,
+    "transport": "gRPC client stream per peer",
+    "wal": "file WAL, one write and one fsync per Ready"
+  },
+  "workload": {
+    "name": "mixed",
+    "clients": 64,
+    "value_bytes": 128,
+    "keys": 10000,
+    "get_percent": 50,
+    "preloaded": true,
+    "warmup_s": 10,
+    "duration_s": 30,
+    "reps": 3,
+    "loop": "closed",
+    "attempt_timeout_ms": 500,
+    "op_timeout_ms": 10000
+  },
+  "results": {
+    "throughput_ops_s": [
+      1680.4666666666667,
+      1791.2666666666667,
+      1844.7333333333333
+    ],
+    "median_rep": 2,
+    "median_throughput_ops_s": 1791.2666666666667,
+    "latency_us": {
+      "count": 53738,
+      "min": 17599,
+      "mean": 35751.723961573094,
+      "p50": 35322.667,
+      "p90": 46224,
+      "p99": 52528.417,
+      "p999": 59960.041,
+      "max": 62087.875
+    },
+    "errors": 0,
+    "retries": 0,
+    "elections_during_run": [
+      0,
+      0,
+      0
+    ],
+    "reps": [
+      {
+        "rep": 1,
+        "window_s": 30,
+        "ops": 50414,
+        "throughput_ops_s": 1680.4666666666667,
+        "errors": 0,
+        "retries": 0,
+        "latency_us": {
+          "count": 50414,
+          "min": 17555.666,
+          "mean": 38084.26708063236,
+          "p50": 34578.583,
+          "p90": 47605.459,
+          "p99": 147502.5,
+          "p999": 203421.5,
+          "max": 230780.834
+        },
+        "latency_by_op_us": {
+          "get": {
+            "count": 25009,
+            "min": 18390.709,
+            "mean": 38265.4311018433,
+            "p50": 34758.334,
+            "p90": 47665.667,
+            "p99": 150742.959,
+            "p999": 203241.708,
+            "max": 230780.834
+          },
+          "put": {
+            "count": 25405,
+            "min": 17555.666,
+            "mean": 37905.92695048219,
+            "p50": 34353.792,
+            "p90": 47536.75,
+            "p99": 142951.709,
+            "p999": 203842,
+            "max": 229130.5
+          }
+        },
+        "elections": 0,
+        "term_start": 1,
+        "term_end": 1,
+        "leader_start": 2,
+        "leader_end": 2
+      },
+      {
+        "rep": 2,
+        "window_s": 30,
+        "ops": 53738,
+        "throughput_ops_s": 1791.2666666666667,
+        "errors": 0,
+        "retries": 0,
+        "latency_us": {
+          "count": 53738,
+          "min": 17599,
+          "mean": 35751.723961573094,
+          "p50": 35322.667,
+          "p90": 46224,
+          "p99": 52528.417,
+          "p999": 59960.041,
+          "max": 62087.875
+        },
+        "latency_by_op_us": {
+          "get": {
+            "count": 26759,
+            "min": 17740.5,
+            "mean": 35758.86229365813,
+            "p50": 35393.5,
+            "p90": 46221.209,
+            "p99": 52528.417,
+            "p999": 59960.041,
+            "max": 62087.875
+          },
+          "put": {
+            "count": 26979,
+            "min": 17599,
+            "mean": 35744.64383894889,
+            "p50": 35260.375,
+            "p90": 46225.834,
+            "p99": 52536.792,
+            "p999": 60046.334,
+            "max": 61593.667
+          }
+        },
+        "elections": 0,
+        "term_start": 1,
+        "term_end": 1,
+        "leader_start": 2,
+        "leader_end": 2
+      },
+      {
+        "rep": 3,
+        "window_s": 30,
+        "ops": 55342,
+        "throughput_ops_s": 1844.7333333333333,
+        "errors": 0,
+        "retries": 0,
+        "latency_us": {
+          "count": 55342,
+          "min": 13438.25,
+          "mean": 34698.21783847675,
+          "p50": 34995,
+          "p90": 45074.708,
+          "p99": 50403,
+          "p999": 53602.5,
+          "max": 57532.292
+        },
+        "latency_by_op_us": {
+          "get": {
+            "count": 27695,
+            "min": 13514,
+            "mean": 34732.27844990084,
+            "p50": 35110.5,
+            "p90": 45094.458,
+            "p99": 50538.666,
+            "p999": 53983.625,
+            "max": 57532.292
+          },
+          "put": {
+            "count": 27647,
+            "min": 13438.25,
+            "mean": 34664.098091908585,
+            "p50": 34874.541,
+            "p90": 45059.541,
+            "p99": 50209.291,
+            "p999": 53306.208,
+            "max": 57518.959
+          }
+        },
+        "elections": 0,
+        "term_start": 1,
+        "term_end": 1,
+        "leader_start": 2,
+        "leader_end": 2
+      }
+    ]
+  },
+  "environment": {
+    "start": {
+      "load1": 3.63,
+      "load5": 5.3,
+      "load15": 7.94,
+      "swap_used_mb": 3415.56,
+      "free_mem_mb": 501.09375,
+      "available_mem_mb": 1598.90625,
+      "vm_processes": [
+        "com.apple.Virtualization.VirtualMachine",
+        "limactl",
+        "ssh.sock [mux]"
+      ]
+    },
+    "end": {
+      "load1": 3.69,
+      "load5": 4.87,
+      "load15": 7.4,
+      "swap_used_mb": 3415.56,
+      "free_mem_mb": 77.9375,
+      "available_mem_mb": 1417.296875,
+      "vm_processes": [
+        "com.apple.Virtualization.VirtualMachine",
+        "limactl",
+        "ssh.sock [mux]"
+      ]
+    },
+    "load_settle_s": 0.034393875,
+    "server_rss_mb": {
+      "1": 103.015625,
+      "2": 107.890625,
+      "3": 104.484375,
+      "4": 106.046875,
+      "5": 105.96875
+    },
+    "thresholds": {
+      "SwapMB": 1024,
+      "LoadPerCore": 0.5
+    }
+  },
+  "noisy": true,
+  "noisy_reasons": [
+    "swap used 3416 MB \u003e 1024 MB",
+    "Docker or a VM is running: com.apple.Virtualization.VirtualMachine, limactl, ssh.sock [mux]"
+  ],
+  "caveats": [
+    "localhost: no real network latency between the nodes",
+    "single machine: all 5 server processes and the load generator share one CPU, memory and disk",
+    "laptop: background load and thermal state affect the numbers; see environment and noisy",
+    "relative behaviour only, not production capacity",
+    "macOS: Go's File.Sync issues F_FULLFSYNC, which flushes the drive cache and is much slower than Linux fsync"
+  ],
+  "wall_s": 135.611967917
+}

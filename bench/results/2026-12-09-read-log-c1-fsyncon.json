@@ -1,0 +1,232 @@
+{
+  "schema": 1,
+  "kind": "benchmark",
+  "date": "2026-12-09T01:30:22+05:30",
+  "command": "raftkv-bench run -cluster-bin bin/raftkv-server -nodes 5 -fsync=true -workload read-log -clients 1 -warmup 10s -duration 30s -reps 3 -out-dir bench/results",
+  "source": {
+    "source_tree": "f54821f7035fa45c1085cca2c25fc0b8ac024ae3",
+    "git_commit": "cd3a5d3fc5e2fda0b971e21a98f46f5a6eb05eb2",
+    "git_dirty": true
+  },
+  "host": {
+    "cpu": "Apple M2",
+    "cores": 8,
+    "ram_gb": 8,
+    "os": "macOS 26.5.2",
+    "go": "go1.27.4"
+  },
+  "config": {
+    "nodes": 5,
+    "tick_ms": 10,
+    "election_ticks": 15,
+    "heartbeat_ticks": 1,
+    "fsync": true,
+    "max_entries_per_msg": 256,
+    "max_inflight_msgs": 1,
+    "snapshots": "not implemented (chunk 7)",
+    "read_mode": "log",
+    "request_timeout_ms": 2000,
+    "transport": "gRPC client stream per peer",
+    "wal": "file WAL, one write and one fsync per Ready"
+  },
+  "workload": {
+    "name": "read-log",
+    "clients": 1,
+    "value_bytes": 128,
+    "keys": 10000,
+    "get_percent": 100,
+    "preloaded": true,
+    "warmup_s": 10,
+    "duration_s": 30,
+    "reps": 3,
+    "loop": "closed",
+    "attempt_timeout_ms": 500,
+    "op_timeout_ms": 10000
+  },
+  "results": {
+    "throughput_ops_s": [
+      93.86666666666666,
+      94.23333333333333,
+      95.26666666666667
+    ],
+    "median_rep": 2,
+    "median_throughput_ops_s": 94.23333333333333,
+    "latency_us": {
+      "count": 2827,
+      "min": 3699.917,
+      "mean": 10607.258530951527,
+      "p50": 10345.958,
+      "p90": 13974.958,
+      "p99": 16884.584,
+      "p999": 22151,
+      "max": 24433.625
+    },
+    "errors": 0,
+    "retries": 0,
+    "elections_during_run": [
+      0,
+      0,
+      0
+    ],
+    "reps": [
+      {
+        "rep": 1,
+        "window_s": 30,
+        "ops": 2816,
+        "throughput_ops_s": 93.86666666666666,
+        "errors": 0,
+        "retries": 0,
+        "latency_us": {
+          "count": 2816,
+          "min": 3428.125,
+          "mean": 10651.746512428972,
+          "p50": 10549.25,
+          "p90": 14106.791,
+          "p99": 17844.584,
+          "p999": 22913,
+          "max": 27109.708
+        },
+        "latency_by_op_us": {
+          "get": {
+            "count": 2816,
+            "min": 3428.125,
+            "mean": 10651.746512428972,
+            "p50": 10549.25,
+            "p90": 14106.791,
+            "p99": 17844.584,
+            "p999": 22913,
+            "max": 27109.708
+          }
+        },
+        "elections": 0,
+        "term_start": 1,
+        "term_end": 1,
+        "leader_start": 5,
+        "leader_end": 5
+      },
+      {
+        "rep": 2,
+        "window_s": 30,
+        "ops": 2827,
+        "throughput_ops_s": 94.23333333333333,
+        "errors": 0,
+        "retries": 0,
+        "latency_us": {
+          "count": 2827,
+          "min": 3699.917,
+          "mean": 10607.258530951527,
+          "p50": 10345.958,
+          "p90": 13974.958,
+          "p99": 16884.584,
+          "p999": 22151,
+          "max": 24433.625
+        },
+        "latency_by_op_us": {
+          "get": {
+            "count": 2827,
+            "min": 3699.917,
+            "mean": 10607.258530951527,
+            "p50": 10345.958,
+            "p90": 13974.958,
+            "p99": 16884.584,
+            "p999": 22151,
+            "max": 24433.625
+          }
+        },
+        "elections": 0,
+        "term_start": 1,
+        "term_end": 1,
+        "leader_start": 5,
+        "leader_end": 5
+      },
+      {
+        "rep": 3,
+        "window_s": 30,
+        "ops": 2858,
+        "throughput_ops_s": 95.26666666666667,
+        "errors": 0,
+        "retries": 0,
+        "latency_us": {
+          "count": 2858,
+          "min": 3442.875,
+          "mean": 10496.79839538138,
+          "p50": 10219.708,
+          "p90": 13787.084,
+          "p99": 17372.75,
+          "p999": 23034.791,
+          "max": 25011.333
+        },
+        "latency_by_op_us": {
+          "get": {
+            "count": 2858,
+            "min": 3442.875,
+            "mean": 10496.79839538138,
+            "p50": 10219.708,
+            "p90": 13787.084,
+            "p99": 17372.75,
+            "p999": 23034.791,
+            "max": 25011.333
+          }
+        },
+        "elections": 0,
+        "term_start": 1,
+        "term_end": 1,
+        "leader_start": 5,
+        "leader_end": 5
+      }
+    ]
+  },
+  "environment": {
+    "start": {
+      "load1": 3.95,
+      "load5": 6.67,
+      "load15": 19.81,
+      "swap_used_mb": 3477.31,
+      "free_mem_mb": 513.46875,
+      "available_mem_mb": 1541.15625,
+      "vm_processes": [
+        "com.apple.Virtualization.VirtualMachine",
+        "limactl",
+        "ssh.sock [mux]"
+      ]
+    },
+    "end": {
+      "load1": 4.22,
+      "load5": 5.96,
+      "load15": 17.73,
+      "swap_used_mb": 3413.31,
+      "free_mem_mb": 206.703125,
+      "available_mem_mb": 1537.1875,
+      "vm_processes": [
+        "com.apple.Virtualization.VirtualMachine",
+        "limactl",
+        "ssh.sock [mux]"
+      ]
+    },
+    "load_settle_s": 10.153944708,
+    "server_rss_mb": {
+      "1": 38.65625,
+      "2": 37.609375,
+      "3": 37.546875,
+      "4": 35.78125,
+      "5": 34.59375
+    },
+    "thresholds": {
+      "SwapMB": 1024,
+      "LoadPerCore": 0.5
+    }
+  },
+  "noisy": true,
+  "noisy_reasons": [
+    "swap used 3477 MB \u003e 1024 MB",
+    "Docker or a VM is running: com.apple.Virtualization.VirtualMachine, limactl, ssh.sock [mux]"
+  ],
+  "caveats": [
+    "localhost: no real network latency between the nodes",
+    "single machine: all 5 server processes and the load generator share one CPU, memory and disk",
+    "laptop: background load and thermal state affect the numbers; see environment and noisy",
+    "relative behaviour only, not production capacity",
+    "macOS: Go's File.Sync issues F_FULLFSYNC, which flushes the drive cache and is much slower than Linux fsync"
+  ],
+  "wall_s": 142.707745083
+}

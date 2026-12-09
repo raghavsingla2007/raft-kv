@@ -1,0 +1,200 @@
+{
+  "schema": 1,
+  "kind": "chaos",
+  "date": "2026-12-09T01:09:47+05:30",
+  "source": {
+    "source_tree": "f54821f7035fa45c1085cca2c25fc0b8ac024ae3",
+    "git_commit": "cd3a5d3fc5e2fda0b971e21a98f46f5a6eb05eb2",
+    "git_dirty": true
+  },
+  "host": {
+    "cpu": "Apple M2",
+    "cores": 8,
+    "ram_gb": 8,
+    "os": "macOS 26.5.2",
+    "go": "go1.27.4"
+  },
+  "profile": {
+    "Name": "dup-heavy-readindex",
+    "Version": 1,
+    "Cluster": {
+      "Name": "dup-heavy-readindex",
+      "Version": 1,
+      "Nodes": 5,
+      "TickMicros": 10000,
+      "ElectionTicks": 10,
+      "HeartbeatTicks": 1,
+      "ClockSkewPercent": 5,
+      "Net": {
+        "Delay": {
+          "MinMicros": 1000,
+          "MaxMicros": 30000,
+          "SpikePercent": 10,
+          "SpikeMinMicros": 100000,
+          "SpikeMaxMicros": 400000
+        },
+        "LossPercent": 0,
+        "DupPercent": 30
+      },
+      "Disk": {
+        "MinMicros": 100,
+        "MaxMicros": 5000,
+        "SpikePercent": 1,
+        "SpikeMinMicros": 20000,
+        "SpikeMaxMicros": 50000
+      },
+      "BatchSizes": [
+        4,
+        16,
+        256
+      ],
+      "ReadMode": "readindex"
+    },
+    "Work": {
+      "Clients": 5,
+      "Keys": 12,
+      "Start": 500000,
+      "Stop": 31000000,
+      "ThinkMin": 0,
+      "ThinkMax": 10000,
+      "GetPercent": 40,
+      "DeletePercent": 10,
+      "ReadOnlyClients": 1,
+      "AttemptTimeout": 100000,
+      "OpTimeout": 5000000,
+      "BackoffMin": 0,
+      "BackoffMax": 0
+    },
+    "ChaosStart": 1000000,
+    "ChaosEnd": 31000000,
+    "Settle": 10000000,
+    "Nemesis": {
+      "IntervalMin": 200000,
+      "IntervalMax": 1000000,
+      "CrashWeight": 3,
+      "PauseWeight": 2,
+      "PartitionWeight": 3,
+      "WeatherWeight": 2,
+      "DiskWeight": 1,
+      "MaxDown": 2,
+      "DownMin": 50000,
+      "DownMax": 2000000,
+      "PauseMin": 100000,
+      "PauseMax": 2000000,
+      "LeaderPercent": 50,
+      "InWindowPercent": 50,
+      "PartitionMin": 500000,
+      "PartitionMax": 3000000,
+      "WeatherMin": 1000000,
+      "WeatherMax": 5000000,
+      "DelayMaxMicros": 50000,
+      "SpikeMaxMicros": 500000,
+      "SpikeMaxPercent": 5,
+      "LossMaxPercent": 20,
+      "DupMaxPercent": 50,
+      "SlowDisk": {
+        "MinMicros": 1000,
+        "MaxMicros": 20000,
+        "SpikePercent": 5,
+        "SpikeMinMicros": 50000,
+        "SpikeMaxMicros": 200000
+      },
+      "DiskMin": 1000000,
+      "DiskMax": 5000000
+    },
+    "LinTimeout": 30000000000
+  },
+  "seeds": "1-10000",
+  "workers": 8,
+  "runs": 10000,
+  "counts": {
+    "LINEARIZABILITY_UNKNOWN": 0,
+    "LINEARIZABILITY_VIOLATION": 0,
+    "LIVENESS_FAILURE": 0,
+    "PANIC": 0,
+    "PASS": 10000,
+    "SAFETY_VIOLATION": 0
+  },
+  "safety_by_property": {},
+  "low_coverage": 0,
+  "low_coverage_threshold": 10,
+  "completed_ops_per_run": {
+    "min": 370,
+    "p10": 668,
+    "median": 849,
+    "p99": 1301,
+    "max": 1749,
+    "n": 10000
+  },
+  "unknown_ops_per_run": {
+    "min": 0,
+    "p10": 0,
+    "median": 0,
+    "p99": 3,
+    "max": 5,
+    "n": 10000
+  },
+  "ops_per_key": {
+    "min": 21,
+    "p10": 54,
+    "median": 72,
+    "p99": 116,
+    "max": 179,
+    "n": 120000
+  },
+  "porcupine_ms": {
+    "min": 0.266,
+    "p10": 0.775,
+    "median": 1.903,
+    "p99": 59.371,
+    "max": 249.885,
+    "n": 10000
+  },
+  "run_wall_ms": {
+    "min": 65.633,
+    "p10": 143.098,
+    "median": 237.638,
+    "p99": 501.231,
+    "max": 810.32,
+    "n": 10000
+  },
+  "pending_events_peak": {
+    "min": 266,
+    "p10": 412,
+    "median": 562,
+    "p99": 933,
+    "max": 1746,
+    "n": 10000
+  },
+  "pending_events_budget": 100000,
+  "wall_seconds": 306.538574292,
+  "faults_total": {
+    "crashes": [
+      63479,
+      63214
+    ],
+    "crashes_between_save_and_sync": [
+      32406,
+      32239
+    ],
+    "leader_crashes": 71290,
+    "restarts": 126693,
+    "pauses": 84787,
+    "leader_pauses": 47560,
+    "partitions": [
+      18458,
+      18652,
+      18575,
+      18397,
+      18624
+    ],
+    "heals": 89003,
+    "weather": 92273,
+    "disk_weather": 46329
+  },
+  "failures": [],
+  "caveats": [
+    "single machine; wall times depend on the host's load",
+    "virtual time: a run's outcome depends only on seed, profile, commit and Go version"
+  ]
+}

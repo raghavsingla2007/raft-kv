@@ -1,0 +1,233 @@
+{
+  "schema": 1,
+  "kind": "benchmark",
+  "date": "2026-12-09T01:25:06+05:30",
+  "command": "raftkv-bench run -cluster-bin bin/raftkv-server -nodes 5 -fsync=true -workload write -clients 64 -warmup 10s -duration 30s -reps 3 -out-dir bench/results",
+  "source": {
+    "source_tree": "f54821f7035fa45c1085cca2c25fc0b8ac024ae3",
+    "git_commit": "cd3a5d3fc5e2fda0b971e21a98f46f5a6eb05eb2",
+    "git_dirty": true
+  },
+  "host": {
+    "cpu": "Apple M2",
+    "cores": 8,
+    "ram_gb": 8,
+    "os": "macOS 26.5.2",
+    "go": "go1.27.4"
+  },
+  "config": {
+    "nodes": 5,
+    "tick_ms": 10,
+    "election_ticks": 15,
+    "heartbeat_ticks": 1,
+    "fsync": true,
+    "max_entries_per_msg": 256,
+    "max_inflight_msgs": 1,
+    "snapshots": "not implemented (chunk 7)",
+    "read_mode": "log",
+    "request_timeout_ms": 2000,
+    "transport": "gRPC client stream per peer",
+    "wal": "file WAL, one write and one fsync per Ready"
+  },
+  "workload": {
+    "name": "write",
+    "clients": 64,
+    "value_bytes": 128,
+    "keys": 10000,
+    "get_percent": 0,
+    "preloaded": true,
+    "warmup_s": 10,
+    "duration_s": 30,
+    "reps": 3,
+    "loop": "closed",
+    "attempt_timeout_ms": 500,
+    "op_timeout_ms": 10000
+  },
+  "results": {
+    "throughput_ops_s": [
+      1804.4666666666667,
+      1542.4666666666667,
+      1721.6
+    ],
+    "median_rep": 3,
+    "median_throughput_ops_s": 1721.6,
+    "latency_us": {
+      "count": 51648,
+      "min": 17762.792,
+      "mean": 37162.50572326145,
+      "p50": 37632.25,
+      "p90": 47950.625,
+      "p99": 57161.584,
+      "p999": 66982.417,
+      "max": 68976.917
+    },
+    "errors": 0,
+    "retries": 0,
+    "elections_during_run": [
+      0,
+      0,
+      0
+    ],
+    "reps": [
+      {
+        "rep": 1,
+        "window_s": 30,
+        "ops": 54134,
+        "throughput_ops_s": 1804.4666666666667,
+        "errors": 0,
+        "retries": 0,
+        "latency_us": {
+          "count": 54134,
+          "min": 15136.333,
+          "mean": 35464.13519569956,
+          "p50": 35126.834,
+          "p90": 45891.542,
+          "p99": 52840.167,
+          "p999": 63688.25,
+          "max": 72910.209
+        },
+        "latency_by_op_us": {
+          "put": {
+            "count": 54134,
+            "min": 15136.333,
+            "mean": 35464.13519569956,
+            "p50": 35126.834,
+            "p90": 45891.542,
+            "p99": 52840.167,
+            "p999": 63688.25,
+            "max": 72910.209
+          }
+        },
+        "elections": 0,
+        "term_start": 1,
+        "term_end": 1,
+        "leader_start": 1,
+        "leader_end": 1
+      },
+      {
+        "rep": 2,
+        "window_s": 30,
+        "ops": 46274,
+        "throughput_ops_s": 1542.4666666666667,
+        "errors": 0,
+        "retries": 0,
+        "latency_us": {
+          "count": 46274,
+          "min": 17084.458,
+          "mean": 41497.7070663439,
+          "p50": 37295.541,
+          "p90": 50673.333,
+          "p99": 176112.542,
+          "p999": 193197.833,
+          "max": 195672.917
+        },
+        "latency_by_op_us": {
+          "put": {
+            "count": 46274,
+            "min": 17084.458,
+            "mean": 41497.7070663439,
+            "p50": 37295.541,
+            "p90": 50673.333,
+            "p99": 176112.542,
+            "p999": 193197.833,
+            "max": 195672.917
+          }
+        },
+        "elections": 0,
+        "term_start": 1,
+        "term_end": 1,
+        "leader_start": 1,
+        "leader_end": 1
+      },
+      {
+        "rep": 3,
+        "window_s": 30,
+        "ops": 51648,
+        "throughput_ops_s": 1721.6,
+        "errors": 0,
+        "retries": 0,
+        "latency_us": {
+          "count": 51648,
+          "min": 17762.792,
+          "mean": 37162.50572326145,
+          "p50": 37632.25,
+          "p90": 47950.625,
+          "p99": 57161.584,
+          "p999": 66982.417,
+          "max": 68976.917
+        },
+        "latency_by_op_us": {
+          "put": {
+            "count": 51648,
+            "min": 17762.792,
+            "mean": 37162.50572326145,
+            "p50": 37632.25,
+            "p90": 47950.625,
+            "p99": 57161.584,
+            "p999": 66982.417,
+            "max": 68976.917
+          }
+        },
+        "elections": 0,
+        "term_start": 1,
+        "term_end": 1,
+        "leader_start": 1,
+        "leader_end": 1
+      }
+    ]
+  },
+  "environment": {
+    "start": {
+      "load1": 4.18,
+      "load5": 8.01,
+      "load15": 22.63,
+      "swap_used_mb": 3416.06,
+      "free_mem_mb": 193.578125,
+      "available_mem_mb": 1421.53125,
+      "vm_processes": [
+        "com.apple.Virtualization.VirtualMachine",
+        "limactl",
+        "ssh.sock [mux]"
+      ]
+    },
+    "end": {
+      "load1": 4.66,
+      "load5": 6.98,
+      "load15": 20.23,
+      "swap_used_mb": 3477.31,
+      "free_mem_mb": 175.6875,
+      "available_mem_mb": 1286.015625,
+      "vm_processes": [
+        "com.apple.Virtualization.VirtualMachine",
+        "limactl",
+        "ssh.sock [mux]"
+      ]
+    },
+    "load_settle_s": 182.305740625,
+    "server_rss_mb": {
+      "1": 126.671875,
+      "2": 93.71875,
+      "3": 94.921875,
+      "4": 97.65625,
+      "5": 94.5625
+    },
+    "thresholds": {
+      "SwapMB": 1024,
+      "LoadPerCore": 0.5
+    }
+  },
+  "noisy": true,
+  "noisy_reasons": [
+    "swap used 3416 MB \u003e 1024 MB",
+    "1-minute load average 4.18 \u003e 4.0 (half of 8 cores)",
+    "Docker or a VM is running: com.apple.Virtualization.VirtualMachine, limactl, ssh.sock [mux]"
+  ],
+  "caveats": [
+    "localhost: no real network latency between the nodes",
+    "single machine: all 5 server processes and the load generator share one CPU, memory and disk",
+    "laptop: background load and thermal state affect the numbers; see environment and noisy",
+    "relative behaviour only, not production capacity",
+    "macOS: Go's File.Sync issues F_FULLFSYNC, which flushes the drive cache and is much slower than Linux fsync"
+  ],
+  "wall_s": 315.63604625
+}

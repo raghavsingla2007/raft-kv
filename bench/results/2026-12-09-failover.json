@@ -1,0 +1,455 @@
+{
+  "schema": 1,
+  "kind": "failover",
+  "date": "2026-12-09T02:12:16+05:30",
+  "command": "raftkv-bench failover -cluster-bin bin/raftkv-server -nodes 5 -trials 30 -out bench/results/2026-12-09-failover.json",
+  "source": {
+    "source_tree": "f54821f7035fa45c1085cca2c25fc0b8ac024ae3",
+    "git_commit": "cd3a5d3fc5e2fda0b971e21a98f46f5a6eb05eb2",
+    "git_dirty": true
+  },
+  "host": {
+    "cpu": "Apple M2",
+    "cores": 8,
+    "ram_gb": 8,
+    "os": "macOS 26.5.2",
+    "go": "go1.27.4"
+  },
+  "config": {
+    "nodes": 5,
+    "tick_ms": 10,
+    "election_ticks": 15,
+    "heartbeat_ticks": 1,
+    "fsync": true,
+    "max_entries_per_msg": 256,
+    "max_inflight_msgs": 1,
+    "snapshots": "not implemented (chunk 7)",
+    "read_mode": "log",
+    "request_timeout_ms": 2000,
+    "transport": "gRPC client stream per peer",
+    "wal": "file WAL, one write and one fsync per Ready"
+  },
+  "writer_ms": {
+    "attempt_timeout": 50,
+    "backoff_max": 5,
+    "interval": 5
+  },
+  "poll_interval_ms": 5,
+  "definition": {
+    "election_ms": "t1 - t0, t1 = first Status response from a survivor (polled every poll_interval_ms) reporting itself leader with a higher term",
+    "elections": "term of the first new leader minus the killed leader's term; more than 1 means a split vote",
+    "failover_ms": "t2 - t0, t2 = response time of the first write acknowledged after t0 by a node other than the killed leader (client-visible unavailability)",
+    "resolution": "about poll_interval_ms for election_ms and write interval + backoff for failover_ms",
+    "t0": "immediately before SIGKILL is sent to the leader (found via the Status RPC)"
+  },
+  "trials": 30,
+  "ok": 30,
+  "election_ms": {
+    "n": 30,
+    "min": 148.653,
+    "mean": 202.96766666666662,
+    "median": 175.126,
+    "p90": 256.794,
+    "p99": 573.761,
+    "max": 573.761
+  },
+  "failover_ms": {
+    "n": 30,
+    "min": 163.981,
+    "mean": 216.8314,
+    "median": 190.987,
+    "p90": 271.001,
+    "p99": 582.843,
+    "max": 582.843
+  },
+  "elections_per_trial": [
+    3,
+    1,
+    1,
+    2,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1
+  ],
+  "samples": [
+    {
+      "trial": 1,
+      "killed": 3,
+      "term_before": 1,
+      "term_after": 4,
+      "elections": 3,
+      "election_ms": 573.761,
+      "failover_ms": 582.843,
+      "recover_ms": 1264.96
+    },
+    {
+      "trial": 2,
+      "killed": 1,
+      "term_before": 6,
+      "term_after": 7,
+      "elections": 1,
+      "election_ms": 157.652,
+      "failover_ms": 169.011,
+      "recover_ms": 1522.855
+    },
+    {
+      "trial": 3,
+      "killed": 5,
+      "term_before": 12,
+      "term_after": 13,
+      "elections": 1,
+      "election_ms": 158.158,
+      "failover_ms": 167.969,
+      "recover_ms": 1056.54
+    },
+    {
+      "trial": 4,
+      "killed": 4,
+      "term_before": 16,
+      "term_after": 18,
+      "elections": 2,
+      "election_ms": 314.065,
+      "failover_ms": 326.063,
+      "recover_ms": 1376.453
+    },
+    {
+      "trial": 5,
+      "killed": 3,
+      "term_before": 22,
+      "term_after": 23,
+      "elections": 1,
+      "election_ms": 182.303,
+      "failover_ms": 193.027,
+      "recover_ms": 1484.87
+    },
+    {
+      "trial": 6,
+      "killed": 4,
+      "term_before": 25,
+      "term_after": 26,
+      "elections": 1,
+      "election_ms": 173.86,
+      "failover_ms": 189.149,
+      "recover_ms": 1047.624
+    },
+    {
+      "trial": 7,
+      "killed": 1,
+      "term_before": 28,
+      "term_after": 29,
+      "elections": 1,
+      "election_ms": 256.794,
+      "failover_ms": 271.001,
+      "recover_ms": 1135.579
+    },
+    {
+      "trial": 8,
+      "killed": 5,
+      "term_before": 32,
+      "term_after": 33,
+      "elections": 1,
+      "election_ms": 217.939,
+      "failover_ms": 235.926,
+      "recover_ms": 1268.989
+    },
+    {
+      "trial": 9,
+      "killed": 3,
+      "term_before": 36,
+      "term_after": 37,
+      "elections": 1,
+      "election_ms": 165.201,
+      "failover_ms": 181.232,
+      "recover_ms": 1163.911
+    },
+    {
+      "trial": 10,
+      "killed": 2,
+      "term_before": 37,
+      "term_after": 38,
+      "elections": 1,
+      "election_ms": 154.984,
+      "failover_ms": 169.037,
+      "recover_ms": 1004.783
+    },
+    {
+      "trial": 11,
+      "killed": 5,
+      "term_before": 40,
+      "term_after": 41,
+      "elections": 1,
+      "election_ms": 164.823,
+      "failover_ms": 176.724,
+      "recover_ms": 1243.471
+    },
+    {
+      "trial": 12,
+      "killed": 3,
+      "term_before": 45,
+      "term_after": 46,
+      "elections": 1,
+      "election_ms": 182.136,
+      "failover_ms": 195.266,
+      "recover_ms": 1382.551
+    },
+    {
+      "trial": 13,
+      "killed": 5,
+      "term_before": 48,
+      "term_after": 49,
+      "elections": 1,
+      "election_ms": 207.37,
+      "failover_ms": 220.144,
+      "recover_ms": 1253.083
+    },
+    {
+      "trial": 14,
+      "killed": 4,
+      "term_before": 54,
+      "term_after": 55,
+      "elections": 1,
+      "election_ms": 148.653,
+      "failover_ms": 164.206,
+      "recover_ms": 1549.095
+    },
+    {
+      "trial": 15,
+      "killed": 1,
+      "term_before": 57,
+      "term_after": 58,
+      "elections": 1,
+      "election_ms": 159.022,
+      "failover_ms": 174.126,
+      "recover_ms": 1254.849
+    },
+    {
+      "trial": 16,
+      "killed": 4,
+      "term_before": 60,
+      "term_after": 61,
+      "elections": 1,
+      "election_ms": 152.36,
+      "failover_ms": 163.981,
+      "recover_ms": 1214.105
+    },
+    {
+      "trial": 17,
+      "killed": 1,
+      "term_before": 65,
+      "term_after": 66,
+      "elections": 1,
+      "election_ms": 220.231,
+      "failover_ms": 239.215,
+      "recover_ms": 1427.492
+    },
+    {
+      "trial": 18,
+      "killed": 5,
+      "term_before": 69,
+      "term_after": 70,
+      "elections": 1,
+      "election_ms": 179.047,
+      "failover_ms": 193.312,
+      "recover_ms": 1021.433
+    },
+    {
+      "trial": 19,
+      "killed": 1,
+      "term_before": 72,
+      "term_after": 73,
+      "elections": 1,
+      "election_ms": 153.42,
+      "failover_ms": 172.809,
+      "recover_ms": 1572.874
+    },
+    {
+      "trial": 20,
+      "killed": 4,
+      "term_before": 76,
+      "term_after": 77,
+      "elections": 1,
+      "election_ms": 208.463,
+      "failover_ms": 218.5,
+      "recover_ms": 1307.227
+    },
+    {
+      "trial": 21,
+      "killed": 2,
+      "term_before": 82,
+      "term_after": 83,
+      "elections": 1,
+      "election_ms": 214.697,
+      "failover_ms": 231.877,
+      "recover_ms": 1138.181
+    },
+    {
+      "trial": 22,
+      "killed": 1,
+      "term_before": 87,
+      "term_after": 88,
+      "elections": 1,
+      "election_ms": 230.74,
+      "failover_ms": 241.614,
+      "recover_ms": 1050.71
+    },
+    {
+      "trial": 23,
+      "killed": 3,
+      "term_before": 90,
+      "term_after": 91,
+      "elections": 1,
+      "election_ms": 170.118,
+      "failover_ms": 183.115,
+      "recover_ms": 1042.888
+    },
+    {
+      "trial": 24,
+      "killed": 4,
+      "term_before": 93,
+      "term_after": 94,
+      "elections": 1,
+      "election_ms": 234.231,
+      "failover_ms": 248.889,
+      "recover_ms": 1009.285
+    },
+    {
+      "trial": 25,
+      "killed": 3,
+      "term_before": 96,
+      "term_after": 97,
+      "elections": 1,
+      "election_ms": 158.701,
+      "failover_ms": 175.686,
+      "recover_ms": 1058.837
+    },
+    {
+      "trial": 26,
+      "killed": 5,
+      "term_before": 102,
+      "term_after": 103,
+      "elections": 1,
+      "election_ms": 163.91,
+      "failover_ms": 172.987,
+      "recover_ms": 1237.8
+    },
+    {
+      "trial": 27,
+      "killed": 4,
+      "term_before": 107,
+      "term_after": 108,
+      "elections": 1,
+      "election_ms": 162.089,
+      "failover_ms": 176.153,
+      "recover_ms": 1231.291
+    },
+    {
+      "trial": 28,
+      "killed": 5,
+      "term_before": 110,
+      "term_after": 111,
+      "elections": 1,
+      "election_ms": 273.959,
+      "failover_ms": 287.259,
+      "recover_ms": 1172.632
+    },
+    {
+      "trial": 29,
+      "killed": 1,
+      "term_before": 113,
+      "term_after": 114,
+      "elections": 1,
+      "election_ms": 175.126,
+      "failover_ms": 190.987,
+      "recover_ms": 1112.066
+    },
+    {
+      "trial": 30,
+      "killed": 5,
+      "term_before": 116,
+      "term_after": 117,
+      "elections": 1,
+      "election_ms": 175.217,
+      "failover_ms": 192.834,
+      "recover_ms": 1170.85
+    }
+  ],
+  "failed": [],
+  "environment": {
+    "start": {
+      "load1": 4.65,
+      "load5": 7.72,
+      "load15": 8.4,
+      "swap_used_mb": 3995.25,
+      "free_mem_mb": 400.671875,
+      "available_mem_mb": 2082.03125,
+      "vm_processes": [
+        "com.apple.Virtualization.VirtualMachine",
+        "limactl",
+        "ssh.sock [mux]"
+      ]
+    },
+    "end": {
+      "load1": 3.89,
+      "load5": 6.93,
+      "load15": 8.06,
+      "swap_used_mb": 3987.25,
+      "free_mem_mb": 178.234375,
+      "available_mem_mb": 1928.75,
+      "vm_processes": [
+        "com.apple.Virtualization.VirtualMachine",
+        "limactl",
+        "ssh.sock [mux]"
+      ]
+    },
+    "load_settle_s": 182.002557459,
+    "server_rss_mb": {
+      "1": 22.453125,
+      "2": 25.296875,
+      "3": 24.59375,
+      "4": 24.40625,
+      "5": 22.140625
+    },
+    "thresholds": {
+      "SwapMB": 1024,
+      "LoadPerCore": 0.5
+    }
+  },
+  "noisy": true,
+  "noisy_reasons": [
+    "swap used 3995 MB \u003e 1024 MB",
+    "1-minute load average 4.65 \u003e 4.0 (half of 8 cores)",
+    "Docker or a VM is running: com.apple.Virtualization.VirtualMachine, limactl, ssh.sock [mux]"
+  ],
+  "caveats": [
+    "localhost: no real network latency between the nodes",
+    "single machine: all 5 server processes and the load generator share one CPU, memory and disk",
+    "laptop: background load and thermal state affect the numbers; see environment and noisy",
+    "relative behaviour only, not production capacity",
+    "macOS: Go's File.Sync issues F_FULLFSYNC, which flushes the drive cache and is much slower than Linux fsync",
+    "failover depends mostly on the election timeout, recorded in config"
+  ],
+  "wall_s": 247.711469958
+}

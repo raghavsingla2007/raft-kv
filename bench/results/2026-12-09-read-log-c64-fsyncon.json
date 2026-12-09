@@ -1,0 +1,232 @@
+{
+  "schema": 1,
+  "kind": "benchmark",
+  "date": "2026-12-09T01:37:55+05:30",
+  "command": "raftkv-bench run -cluster-bin bin/raftkv-server -nodes 5 -fsync=true -workload read-log -clients 64 -warmup 10s -duration 30s -reps 3 -out-dir bench/results",
+  "source": {
+    "source_tree": "f54821f7035fa45c1085cca2c25fc0b8ac024ae3",
+    "git_commit": "cd3a5d3fc5e2fda0b971e21a98f46f5a6eb05eb2",
+    "git_dirty": true
+  },
+  "host": {
+    "cpu": "Apple M2",
+    "cores": 8,
+    "ram_gb": 8,
+    "os": "macOS 26.5.2",
+    "go": "go1.27.4"
+  },
+  "config": {
+    "nodes": 5,
+    "tick_ms": 10,
+    "election_ticks": 15,
+    "heartbeat_ticks": 1,
+    "fsync": true,
+    "max_entries_per_msg": 256,
+    "max_inflight_msgs": 1,
+    "snapshots": "not implemented (chunk 7)",
+    "read_mode": "log",
+    "request_timeout_ms": 2000,
+    "transport": "gRPC client stream per peer",
+    "wal": "file WAL, one write and one fsync per Ready"
+  },
+  "workload": {
+    "name": "read-log",
+    "clients": 64,
+    "value_bytes": 128,
+    "keys": 10000,
+    "get_percent": 100,
+    "preloaded": true,
+    "warmup_s": 10,
+    "duration_s": 30,
+    "reps": 3,
+    "loop": "closed",
+    "attempt_timeout_ms": 500,
+    "op_timeout_ms": 10000
+  },
+  "results": {
+    "throughput_ops_s": [
+      1585.8666666666666,
+      1781.8,
+      1716.9
+    ],
+    "median_rep": 3,
+    "median_throughput_ops_s": 1716.9,
+    "latency_us": {
+      "count": 51507,
+      "min": 15323.542,
+      "mean": 37281.44572689151,
+      "p50": 37529.333,
+      "p90": 47488.292,
+      "p99": 61334.75,
+      "p999": 229521.542,
+      "max": 268001.083
+    },
+    "errors": 0,
+    "retries": 0,
+    "elections_during_run": [
+      0,
+      0,
+      0
+    ],
+    "reps": [
+      {
+        "rep": 1,
+        "window_s": 30,
+        "ops": 47576,
+        "throughput_ops_s": 1585.8666666666666,
+        "errors": 0,
+        "retries": 0,
+        "latency_us": {
+          "count": 47576,
+          "min": 16800.833,
+          "mean": 40362.266479212514,
+          "p50": 37672.25,
+          "p90": 48875.917,
+          "p99": 160336.333,
+          "p999": 218961.666,
+          "max": 225086.166
+        },
+        "latency_by_op_us": {
+          "get": {
+            "count": 47576,
+            "min": 16800.833,
+            "mean": 40362.266479212514,
+            "p50": 37672.25,
+            "p90": 48875.917,
+            "p99": 160336.333,
+            "p999": 218961.666,
+            "max": 225086.166
+          }
+        },
+        "elections": 0,
+        "term_start": 1,
+        "term_end": 1,
+        "leader_start": 2,
+        "leader_end": 2
+      },
+      {
+        "rep": 2,
+        "window_s": 30,
+        "ops": 53454,
+        "throughput_ops_s": 1781.8,
+        "errors": 0,
+        "retries": 0,
+        "latency_us": {
+          "count": 53454,
+          "min": 17981.959,
+          "mean": 35928.46723117108,
+          "p50": 35697.042,
+          "p90": 46442.291,
+          "p99": 53592.375,
+          "p999": 63516.708,
+          "max": 68467.125
+        },
+        "latency_by_op_us": {
+          "get": {
+            "count": 53454,
+            "min": 17981.959,
+            "mean": 35928.46723117108,
+            "p50": 35697.042,
+            "p90": 46442.291,
+            "p99": 53592.375,
+            "p999": 63516.708,
+            "max": 68467.125
+          }
+        },
+        "elections": 0,
+        "term_start": 1,
+        "term_end": 1,
+        "leader_start": 2,
+        "leader_end": 2
+      },
+      {
+        "rep": 3,
+        "window_s": 30,
+        "ops": 51507,
+        "throughput_ops_s": 1716.9,
+        "errors": 0,
+        "retries": 0,
+        "latency_us": {
+          "count": 51507,
+          "min": 15323.542,
+          "mean": 37281.44572689151,
+          "p50": 37529.333,
+          "p90": 47488.292,
+          "p99": 61334.75,
+          "p999": 229521.542,
+          "max": 268001.083
+        },
+        "latency_by_op_us": {
+          "get": {
+            "count": 51507,
+            "min": 15323.542,
+            "mean": 37281.44572689151,
+            "p50": 37529.333,
+            "p90": 47488.292,
+            "p99": 61334.75,
+            "p999": 229521.542,
+            "max": 268001.083
+          }
+        },
+        "elections": 0,
+        "term_start": 1,
+        "term_end": 1,
+        "leader_start": 2,
+        "leader_end": 2
+      }
+    ]
+  },
+  "environment": {
+    "start": {
+      "load1": 3.77,
+      "load5": 4.99,
+      "load15": 13.07,
+      "swap_used_mb": 3381.31,
+      "free_mem_mb": 207.875,
+      "available_mem_mb": 1591.859375,
+      "vm_processes": [
+        "com.apple.Virtualization.VirtualMachine",
+        "limactl",
+        "ssh.sock [mux]"
+      ]
+    },
+    "end": {
+      "load1": 5.22,
+      "load5": 5.28,
+      "load15": 12.05,
+      "swap_used_mb": 3373.31,
+      "free_mem_mb": 174.859375,
+      "available_mem_mb": 1431.21875,
+      "vm_processes": [
+        "com.apple.Virtualization.VirtualMachine",
+        "limactl",
+        "ssh.sock [mux]"
+      ]
+    },
+    "load_settle_s": 60.669986333,
+    "server_rss_mb": {
+      "1": 61.46875,
+      "2": 80.828125,
+      "3": 58.484375,
+      "4": 63.125,
+      "5": 59.015625
+    },
+    "thresholds": {
+      "SwapMB": 1024,
+      "LoadPerCore": 0.5
+    }
+  },
+  "noisy": true,
+  "noisy_reasons": [
+    "swap used 3381 MB \u003e 1024 MB",
+    "Docker or a VM is running: com.apple.Virtualization.VirtualMachine, limactl, ssh.sock [mux]"
+  ],
+  "caveats": [
+    "localhost: no real network latency between the nodes",
+    "single machine: all 5 server processes and the load generator share one CPU, memory and disk",
+    "laptop: background load and thermal state affect the numbers; see environment and noisy",
+    "relative behaviour only, not production capacity",
+    "macOS: Go's File.Sync issues F_FULLFSYNC, which flushes the drive cache and is much slower than Linux fsync"
+  ],
+  "wall_s": 193.395664666
+}

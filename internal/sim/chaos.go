@@ -269,6 +269,13 @@ type RunResult struct {
 // Pass reports whether the run passed.
 func (r RunResult) Pass() bool { return r.Category == CategoryPass }
 
+// StormDetail is the Detail of a LIVENESS_FAILURE whose event queue
+// reached the event budget (MaxPendingEvents): a message storm.
+const StormDetail = "event budget exceeded (message storm)"
+
+// Storm reports whether the run was stopped by the event budget.
+func (r RunResult) Storm() bool { return r.Category == CategoryLiveness && r.Detail == StormDetail }
+
 // LowCoverage reports whether the run completed fewer than LowCoverageOps
 // operations.
 func (r RunResult) LowCoverage() bool { return r.CompletedOps < LowCoverageOps }
@@ -507,7 +514,7 @@ func (r *RunResult) classifyErr(err error) {
 	}
 	var eb *EventBudgetError
 	if errors.As(err, &eb) {
-		r.Category, r.Detail = CategoryLiveness, "event budget exceeded (message storm)"
+		r.Category, r.Detail = CategoryLiveness, StormDetail
 		return
 	}
 	r.Category, r.Detail = CategoryPanic, "error"

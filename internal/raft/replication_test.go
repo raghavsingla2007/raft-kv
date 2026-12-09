@@ -382,7 +382,7 @@ func TestAppend_AlreadyHeldEntriesNeedNoWrite(t *testing.T) {
 }
 
 // TestLeader_RejectBacksUpButNotBelowMatch: a reject of the current probe
-// moves nextIndex back and resends at once, but nextIndex never drops below
+// moves nextIndex back and resends at once (once per probe), but nextIndex never drops below
 // matchIndex+1, even when the conflict position is below it (P7).
 func TestLeader_RejectBacksUpButNotBelowMatch(t *testing.T) {
 	n := newTestNode(t, 1, 3)
@@ -397,14 +397,18 @@ func TestLeader_RejectBacksUpButNotBelowMatch(t *testing.T) {
 	takeMessages(n)
 	pr := &n.prs[1]
 	pr.next = 5 // as if optimistic probing had moved it ahead
-	for range 5 {
+	// The first reject backs up to the floor match+1 = 3; the reject of the
+	// probe at 2 (= match) cannot move it further and resends once; the
+	// same reject again (a duplicate, or the reject of a heartbeat at the
+	// same point) resends nothing (task 6.0: one resend per probe).
+	for i, want := range []int{1, 1, 0, 0} {
 		mustStep(t, n, Message{Type: MsgAppResp, From: 2, To: 1, Term: 1, Success: false, RejectIndex: pr.next - 1, ConflictIndex: 1})
 		apps := appsTo(takeMessages(n), 2)
-		if len(apps) != 1 {
-			t.Fatalf("a reject sent %d appends, want 1", len(apps))
+		if len(apps) != want {
+			t.Fatalf("reject %d sent %d appends, want %d", i+1, len(apps), want)
 		}
-		if pr.next < pr.match+1 || apps[0].PrevLogIndex != pr.next-1 {
-			t.Fatalf("next %d match %d, append prev %d", pr.next, pr.match, apps[0].PrevLogIndex)
+		if pr.next < pr.match+1 || (want == 1 && apps[0].PrevLogIndex != pr.next-1) {
+			t.Fatalf("next %d match %d, appends %+v", pr.next, pr.match, apps)
 		}
 	}
 	if pr.next != 3 || pr.match != 2 {

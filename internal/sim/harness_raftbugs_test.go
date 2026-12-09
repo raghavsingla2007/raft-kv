@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/raghavsingla2007/raft-kv/internal/raft"
 )
 
 // Harness self-test, fast subset (docs/PLAN.md §7.6). Each knob
@@ -72,17 +74,47 @@ func TestHarnessKnobs_Names(t *testing.T) {
 
 // TestRegression_EndToEndMessageStorm: with the driver-level checks off
 // (end-to-end only), FsyncOff lets a follower forget entries it
-// acknowledged; the leader keeps resending above them, every reject
-// triggers another send at once, and with 30% duplication the messages in
-// flight grow exponentially while virtual time stalls. Before the event
-// budget this run hung its worker and grew to gigabytes (found by the
-// task-5.0a self-test); it must now end quickly as a LIVENESS_FAILURE.
+// acknowledged. The follower then rejects the leader's probe at its
+// matchIndex; fast backup cannot move nextIndex below matchIndex+1, so the
+// reject stayed current and every duplicated copy of it sent another
+// append, whose copies were rejected again: with 30% duplication the
+// messages in flight grew exponentially while virtual time stalled (found
+// by the task-5.0a self-test; the event budget then stopped the run as a
+// LIVENESS_FAILURE). Since task 6.0 one probe causes at most one resend
+// (TestLeader_DuplicatedRejectsResendOnce), so the same run must end
+// without a storm. The seed must still produce the trigger: a follower
+// rejecting a probe at an index it had acknowledged in that term.
 func TestRegression_EndToEndMessageStorm(t *testing.T) {
-	r := runChaos(t, RunOptions{Seed: 3, Profile: mustChaosProfile(t, "dup-heavy"), Knob: "FsyncOff", EndToEndOnly: true})
-	if r.Category != CategoryLiveness || !strings.Contains(r.Error, "event budget exceeded") {
-		t.Fatalf("seed stale: re-pin: %s (%s), want a LIVENESS_FAILURE from the event budget", r.Summary(), r.Error)
+	type link struct {
+		from, to raft.ID
+		term     uint64
 	}
-	if r.MaxPendingEvents < MaxPendingEvents-1 {
-		t.Fatalf("peak pending events %d, want the budget %d", r.MaxPendingEvents, MaxPendingEvents)
+	acked := map[link]uint64{}
+	lostAcks := 0
+	o := RunOptions{Seed: 3, Profile: mustChaosProfile(t, "dup-heavy"), Knob: "FsyncOff", EndToEndOnly: true}
+	o.setup = func(s *Sim) {
+		s.onDeliver = func(_ int64, m raft.Message, _ raft.Status) {
+			if m.Type != raft.MsgAppResp {
+				return
+			}
+			k := link{m.From, m.To, m.Term}
+			if m.Success {
+				acked[k] = max(acked[k], m.MatchIndex)
+			} else if m.ConflictIndex != 0 && m.RejectIndex <= acked[k] {
+				lostAcks++
+			}
+		}
 	}
+	r := runChaos(t, o)
+	if lostAcks == 0 {
+		t.Fatalf("seed stale: re-pin: no follower rejected a probe at an index it had acknowledged (%s)", r.Summary())
+	}
+	if strings.Contains(r.Error, "event budget exceeded") {
+		t.Fatalf("message storm again: %s (%s)", r.Summary(), r.Error)
+	}
+	// Correct runs peak below 1,000 pending events (bench/results).
+	if r.MaxPendingEvents > 5_000 {
+		t.Fatalf("peak pending events %d, want a run without a storm (< 5000); %s", r.MaxPendingEvents, r.Summary())
+	}
+	t.Logf("%d rejects of acknowledged indices, peak pending events %d, %s", lostAcks, r.MaxPendingEvents, r.Summary())
 }

@@ -26,6 +26,17 @@ type progress struct {
 	inflightEnd uint64
 	// inflightTicks counts the ticks since the batch in flight was sent.
 	inflightTicks int
+	// rejectResent is set once a reject of the probe at prevLogIndex
+	// rejectResentAt has triggered a resend. Later rejects of that probe
+	// (duplicated copies, or rejects of heartbeats at the same point)
+	// trigger none, so one probe causes at most one resend; the resend
+	// timer retries after that. Without the cap, a reject that cannot move
+	// nextIndex back (the follower lacks an entry it acknowledged, which
+	// only a disk that loses fsynced data produces) answered every copy
+	// with a new append, and duplication made the messages in flight grow
+	// exponentially (a message storm).
+	rejectResent   bool
+	rejectResentAt uint64
 }
 
 // resetProgress reinitializes the leader state after an election (Fig. 2,
@@ -261,6 +272,7 @@ func (n *Node) handleAppResp(m Message) error {
 		}
 		pr.match = m.MatchIndex
 		pr.next = max(pr.next, pr.match+1)
+		pr.rejectResent = false
 		n.maybeCommit()
 		if pr.inflight && pr.match < pr.inflightEnd {
 			// A heartbeat's reply (or an older batch's): the batch in
@@ -285,9 +297,17 @@ func (n *Node) handleAppResp(m Message) error {
 	if (m.ConflictIndex == 0 || m.RejectIndex != pr.next-1) && !n.cfg.Bugs.acceptStaleReplies() {
 		return nil
 	}
+	// At most one resend per probe: a reject that moves nextIndex back
+	// makes its duplicates stale (the check above), but one that cannot
+	// (nextIndex is already matchIndex+1) leaves them current, and each
+	// copy would send another append.
+	if pr.rejectResent && pr.rejectResentAt == m.RejectIndex && !n.cfg.Bugs.acceptStaleReplies() {
+		return nil
+	}
 	// Rejected: move nextIndex back with fast backup (end of §5.3) and try
 	// again at once.
 	pr.next = n.backupNext(pr, m)
+	pr.rejectResent, pr.rejectResentAt = true, m.RejectIndex
 	n.sendAppend(i)
 	return nil
 }
@@ -297,9 +317,11 @@ func (n *Node) handleAppResp(m Message) error {
 // of them; otherwise it resumes at the follower's conflictIndex (for a log
 // that is too short, conflictTerm is 0 and conflictIndex is its end).
 //
-// The result is always below the current nextIndex, so every reject makes
-// progress, and never below match+1, which a stale or duplicated reject
-// must not undo (P7).
+// The result is below the current nextIndex, so a reject makes progress,
+// unless nextIndex is already match+1: it never goes below match+1, which a
+// stale or duplicated reject must not undo (P7). A follower that rejects
+// the probe at matchIndex has lost an entry it acknowledged; the leader
+// cannot repair that (handleAppResp then resends once per probe).
 func (n *Node) backupNext(pr *progress, m Message) uint64 {
 	next := m.ConflictIndex
 	if m.ConflictTerm != 0 {

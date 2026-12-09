@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -185,5 +186,35 @@ func TestCategoryLabel(t *testing.T) {
 		if got := categoryLabel(tt.r); got != tt.want {
 			t.Fatalf("categoryLabel(%+v) = %q, want %q", tt.r, got, tt.want)
 		}
+	}
+}
+
+// TestEvalKnob_StormIsNotACatch: a run stopped by the event budget (a
+// message storm) goes into its own storm column, never into the catches,
+// and neither does LINEARIZABILITY_UNKNOWN; real violations are catches.
+func TestEvalKnob_StormIsNotACatch(t *testing.T) {
+	results := map[runKey]sim.RunResult{}
+	cats := []sim.RunResult{
+		{Category: sim.CategoryLiveness, Detail: sim.StormDetail},
+		{Category: sim.CategorySafety, Detail: "TermMonotonicity"},
+		{Category: sim.CategoryLinUnknown},
+		{Category: sim.CategoryPass},
+		{Category: sim.CategoryLiveness, Detail: "cluster did not catch up or clients did not finish; n1 down"},
+	}
+	for i, r := range cats {
+		seed := uint64(i + 1)
+		r.Seed, r.Profile, r.Knob, r.EndToEndOnly = seed, "dup-heavy", "FsyncOff", true
+		results[runKey{"FsyncOff", "dup-heavy", seed, true}] = r
+		results[runKey{"", "dup-heavy", seed, false}] = sim.RunResult{Seed: seed, Profile: "dup-heavy", Category: sim.CategoryPass}
+	}
+	pr := evalKnob(results, "abc1234", "FsyncOff", "dup-heavy", 1, uint64(len(cats)), true)
+	if pr.Storm != 1 || !slices.Equal(pr.StormSeeds, []uint64{1}) {
+		t.Fatalf("storm %d seeds %v, want 1 [1]", pr.Storm, pr.StormSeeds)
+	}
+	if pr.Caught != 2 || !slices.Equal(pr.CatchingSeeds, []uint64{2, 5}) || pr.Unknown != 1 {
+		t.Fatalf("caught %d %v unknown %d, want 2 [2 5] and 1", pr.Caught, pr.CatchingSeeds, pr.Unknown)
+	}
+	if pr.FirstSeed != 2 || pr.Rate != 0.4 {
+		t.Fatalf("first seed %d rate %v, want 2 and 0.4", pr.FirstSeed, pr.Rate)
 	}
 }

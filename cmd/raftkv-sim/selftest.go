@@ -53,11 +53,19 @@ var belowFloor = map[string]struct{ reason, tailored string }{
 type knobProfileResult struct {
 	Runs int `json:"runs"`
 	// Caught counts runs with a non-PASS result other than
-	// LINEARIZABILITY_UNKNOWN (a timeout is not a catch).
+	// LINEARIZABILITY_UNKNOWN (a timeout is not a catch) and other than a
+	// message storm (Storm).
 	Caught int     `json:"caught"`
 	Rate   float64 `json:"rate"`
 	// Unknown counts LINEARIZABILITY_UNKNOWN runs.
 	Unknown int `json:"unknown"`
+	// Storm counts runs stopped by the event budget (a LIVENESS_FAILURE
+	// "event budget exceeded (message storm)"), with their seeds. A storm
+	// is reported in its own column and never counts as a catch: the
+	// budget stops a run that no longer makes progress, which says
+	// nothing about whether a check found the bug.
+	Storm      int      `json:"storm"`
+	StormSeeds []uint64 `json:"storm_seeds"`
 	// Categories counts every run by category, with the safety property
 	// or panic detail, e.g. "SAFETY_VIOLATION(ElectionSafety)".
 	Categories map[string]int `json:"categories"`
@@ -280,7 +288,7 @@ type runKey struct {
 // run that passes with every check passes without the driver-level ones
 // too, since the checks only read state.
 func evalKnob(results map[runKey]sim.RunResult, source, k, p string, lo, hi uint64, e2e bool) *knobProfileResult {
-	pr := &knobProfileResult{Categories: map[string]int{}, CatchingSeeds: []uint64{}, ControlsPass: true}
+	pr := &knobProfileResult{Categories: map[string]int{}, CatchingSeeds: []uint64{}, StormSeeds: []uint64{}, ControlsPass: true}
 	for seed := lo; seed <= hi; seed++ {
 		r := results[runKey{k, p, seed, e2e}]
 		pr.Runs++
@@ -290,6 +298,11 @@ func evalKnob(results map[runKey]sim.RunResult, source, k, p string, lo, hi uint
 			continue
 		case sim.CategoryLinUnknown:
 			pr.Unknown++
+			continue
+		}
+		if r.Storm() {
+			pr.Storm++
+			pr.StormSeeds = append(pr.StormSeeds, seed)
 			continue
 		}
 		pr.Caught++
@@ -351,7 +364,7 @@ func (r *selfTestReport) print(w io.Writer) {
 				if pr.FirstSeed != 0 {
 					first = fmt.Sprintf("first seed %d %s", pr.FirstSeed, pr.FirstCategory)
 				}
-				fmt.Fprintf(w, " | %s %2d/%d (%3.0f%%) %s", p, pr.Caught, pr.Runs, 100*pr.Rate, first)
+				fmt.Fprintf(w, " | %s %2d/%d (%3.0f%%) storm %d %s", p, pr.Caught, pr.Runs, 100*pr.Rate, pr.Storm, first)
 			}
 			if k.BelowFloor && !mode.e2e {
 				fmt.Fprintf(w, "  [below %.0f%% on every generic profile; tailored: %s]", 100*detectionFloor, k.Tailored)

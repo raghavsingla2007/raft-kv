@@ -101,7 +101,23 @@ var calmNet = NetWeather{Delay: Latency{MinMicros: 1_000, MaxMicros: 10_000}}
 var chaosProfiles = append(baseChaosProfiles,
 	// The generic profiles with Gets answered by ReadIndex instead of the
 	// log (task 6.5): everything else is the same.
-	withReadIndex(baseChaosProfiles[1]), withReadIndex(baseChaosProfiles[2]))
+	withReadIndex(baseChaosProfiles[1]), withReadIndex(baseChaosProfiles[2]),
+	// The generic chaos profile with snapshots (task 7.3): every node
+	// takes a snapshot and compacts its log every 20-50 applied entries
+	// (drawn per run), so every follower the nemesis crashes, pauses or
+	// partitions for more than a few hundred milliseconds falls behind the
+	// leader's snapshot and must catch up by InstallSnapshot; in either
+	// read mode.
+	snapshotProfile, withReadIndex(snapshotProfile))
+
+// snapshotProfile is the chaos profile as "snapshot", with snapshot
+// thresholds of 20-50 entries.
+var snapshotProfile = func() ChaosProfile {
+	p := baseChaosProfiles[1]
+	p.Name, p.Cluster.Name = "snapshot", "snapshot"
+	p.Cluster.SnapshotMin, p.Cluster.SnapshotMax = 20, 50
+	return p
+}()
 
 // withReadIndex returns p as profile "<name>-readindex": the same run with
 // servers answering Gets by ReadIndex.

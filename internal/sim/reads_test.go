@@ -16,7 +16,7 @@ func TestChaos_ReadIndexServesGetsWithoutLogWrites(t *testing.T) {
 	for _, tt := range []struct {
 		profile  string
 		wantGets bool
-	}{{"chaos-readindex", false}, {"dup-heavy-readindex", false}, {"chaos", true}} {
+	}{{"chaos-readindex", false}, {"dup-heavy-readindex", false}, {"snapshot-readindex", false}, {"chaos", true}} {
 		t.Run(tt.profile, func(t *testing.T) {
 			p := mustChaosProfile(t, tt.profile)
 			for seed := uint64(1); seed <= 3; seed++ {

@@ -1,0 +1,15 @@
+# Chaos run (cmd/raftkv-sim, task 7.3, the first sweep of the snapshot
+# profile): snapshot seed 180 ended in LIVENESS_FAILURE without any
+# injected bug. Node 2, a follower, had handed entries 802-827 to its
+# driver in a Ready whose sync was pending when it installed the leader's
+# snapshot at 826 and kept entry 827 (Fig. 13 rule 6). When that Ready
+# completed, stableAfter stopped at entry 802, inside the compacted
+# prefix, and the snapshot's own Ready raised stableTo only to 826: entry
+# 827 was durable but never stable, so node 2 (later the leader of term
+# 71) never applied anything after 826. Root cause: stableAfter did not
+# count persisted entries an installed snapshot covers as stable.
+# kind=impl: a bug in internal/raft. Replayed by
+# TestRegression_StableIndexAcrossSnapshotInstall.
+seed=180
+profile=snapshot
+kind=impl

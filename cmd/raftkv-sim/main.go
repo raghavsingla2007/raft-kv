@@ -70,7 +70,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs.BoolVar(&o.e2eOnly, "end-to-end-only", false, "turn off the driver-level checks (PersistenceOrdering, VoteUpToDate); invariants and Porcupine still run")
 	fs.BoolVar(&o.selftest, "selftest", false, "run the harness self-test over -seeds (raftbugs build)")
 	fs.BoolVar(&o.failover, "failover", false, "measure simulated failover over -seeds (docs/PLAN.md §8; -profile is ignored)")
-	fs.StringVar(&o.profiles, "profiles", "chaos,dup-heavy,chaos-readindex,dup-heavy-readindex", "generic profiles of the -selftest")
+	fs.StringVar(&o.profiles, "profiles", "chaos,dup-heavy,chaos-readindex,dup-heavy-readindex,snapshot,snapshot-readindex", "generic profiles of the -selftest")
 	fs.StringVar(&o.knobs, "knobs", "", "knobs of the -selftest, comma-separated (empty: all)")
 	fs.IntVar(&o.workers, "j", runtime.NumCPU(), "worker processes for -seeds")
 	fs.StringVar(&o.out, "out", "", "write the results JSON to this file (-seeds)")

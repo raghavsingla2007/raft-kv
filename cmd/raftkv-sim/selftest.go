@@ -34,9 +34,10 @@ var knobPitfalls = map[string]string{
 
 // chaosFamily are the profiles that count as "the generic chaos profile"
 // for the resume metric: chaos with Gets through the log and through
-// ReadIndex (task 6.5). A ReadIndex knob can only be caught with ReadIndex
-// reads.
-var chaosFamily = []string{"chaos", "chaos-readindex"}
+// ReadIndex (task 6.5), without and with snapshots (task 7.3). A ReadIndex
+// knob can only be caught with ReadIndex reads, a snapshot knob only with
+// snapshots.
+var chaosFamily = []string{"chaos", "chaos-readindex", "snapshot", "snapshot-readindex"}
 
 // detectionFloor is the detection rate below which a knob counts as weakly
 // detected by a profile (docs/PLAN.md §7.6).

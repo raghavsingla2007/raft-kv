@@ -63,6 +63,16 @@ func TestHarnessCatches_StaleLocalRead_ReadIndex(t *testing.T) {
 	harnessCatchesOn(t, "chaos-readindex", "StaleLocalRead")
 }
 
+// The snapshot knobs (task 7.2) can only be caught with snapshots on: the
+// generic chaos profile with snapshots (task 7.3).
+func TestHarnessCatches_SnapshotWithoutSessions(t *testing.T) {
+	harnessCatchesOn(t, "snapshot", "SnapshotWithoutSessions")
+}
+
+func TestHarnessCatches_InstallOlderSnapshot(t *testing.T) {
+	harnessCatchesOn(t, "snapshot", "InstallOlderSnapshot")
+}
+
 // TestHarnessKnobs_Names: the raftbugs build has exactly the knobs of
 // docs/PLAN.md §7.6, and an unknown knob is rejected.
 func TestHarnessKnobs_Names(t *testing.T) {

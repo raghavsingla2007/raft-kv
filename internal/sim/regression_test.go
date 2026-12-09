@@ -82,3 +82,42 @@ func lastDurableBefore(st *storage.MemStorage, term uint64) logPos {
 	}
 	return logPos{}
 }
+
+// TestRegression_StableIndexAcrossSnapshotInstall replays
+// testdata/seeds/stable-index-across-snapshot-install.txt: a follower
+// installs a snapshot while a Ready with entries reaching past the
+// snapshot's index is still syncing, and keeps the entries after it; those
+// entries used to stay unstable forever, so the node stopped applying
+// (LIVENESS_FAILURE). The run must pass, and it must still deliver such a
+// snapshot, or the seed no longer tests the fix.
+func TestRegression_StableIndexAcrossSnapshotInstall(t *testing.T) {
+	f := loadSeed(t, "stable-index-across-snapshot-install")
+	if f.kind != seedKindImpl {
+		t.Fatalf("kind = %s, want %s", f.kind, seedKindImpl)
+	}
+	cases := 0
+	var s *Sim
+	r := runChaos(t, RunOptions{Seed: f.seed, Profile: mustChaosProfile(t, f.profile), setup: func(sim *Sim) {
+		s = sim
+		s.onDeliver = func(_ int64, m raft.Message, to raft.Status) {
+			if m.Type != raft.MsgSnap || to.Role != raft.RoleFollower || m.Snapshot.Index <= to.Commit {
+				return
+			}
+			nd := s.nodes[s.pos(m.To)]
+			if nd.pending == nil || len(nd.pending.Entries) == 0 {
+				return
+			}
+			ents := nd.pending.Entries
+			if ents[0].Index <= m.Snapshot.Index && ents[len(ents)-1].Index > m.Snapshot.Index {
+				cases++ // entries both covered and kept are syncing
+			}
+		}
+	}})
+	if cases == 0 {
+		t.Fatalf("seed stale: re-pin: seed %d profile %s no longer installs a snapshot over a syncing Ready that reaches past it (run: %s)", f.seed, f.profile, r.Summary())
+	}
+	if !r.Pass() {
+		t.Fatalf("%s\n%s", ReproLine(r, "test", "go"), r.Error)
+	}
+	t.Logf("seed %d profile %s: %d snapshots installed over a syncing Ready; %s", f.seed, f.profile, cases, r.Summary())
+}

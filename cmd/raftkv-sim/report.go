@@ -130,12 +130,20 @@ type report struct {
 	RunWallMs          dist `json:"run_wall_ms"`
 	// PendingEventsPeak is each run's peak event-queue length; the
 	// simulator stops a run at sim.MaxPendingEvents.
-	PendingEventsPeak dist           `json:"pending_events_peak"`
-	PendingEventsMax  int            `json:"pending_events_budget"`
-	WallSeconds       float64        `json:"wall_seconds"`
-	Faults            sim.FaultStats `json:"faults_total"`
-	Failures          []failure      `json:"failures"`
-	Caveats           []string       `json:"caveats"`
+	PendingEventsPeak dist `json:"pending_events_peak"`
+	// Snapshot coverage (profiles with snapshots, task 7.3): the
+	// snapshot threshold drawn per run, the snapshots taken (compactions)
+	// and installed from a leader (InstallSnapshot) per run, and how many
+	// runs installed at least one. All zero without snapshots.
+	SnapshotThresholds      dist           `json:"snapshot_threshold_per_run"`
+	SnapshotsTakenPerRun    dist           `json:"snapshots_taken_per_run"`
+	InstallSnapshotsPerRun  dist           `json:"install_snapshots_per_run"`
+	RunsWithInstallSnapshot int            `json:"runs_with_install_snapshot"`
+	PendingEventsMax        int            `json:"pending_events_budget"`
+	WallSeconds             float64        `json:"wall_seconds"`
+	Faults                  sim.FaultStats `json:"faults_total"`
+	Failures                []failure      `json:"failures"`
+	Caveats                 []string       `json:"caveats"`
 }
 
 func newReport(prof sim.ChaosProfile, src bench.Source, host bench.Host, o options, lo, hi uint64, results []sim.RunResult, wall time.Duration) *report {
@@ -167,7 +175,7 @@ func newReport(prof sim.ChaosProfile, src bench.Source, host bench.Host, o optio
 	for _, c := range sim.Categories() {
 		r.Counts[c] = 0
 	}
-	var completed, unknown, perKey, lin, runWall, peak []float64
+	var completed, unknown, perKey, lin, runWall, peak, thresholds, taken, installed []float64
 	for _, res := range results {
 		r.Counts[res.Category]++
 		if res.Category == sim.CategorySafety {
@@ -186,6 +194,12 @@ func newReport(prof sim.ChaosProfile, src bench.Source, host bench.Host, o optio
 		}
 		runWall = append(runWall, float64(res.WallMicros)/1000)
 		peak = append(peak, float64(res.MaxPendingEvents))
+		thresholds = append(thresholds, float64(res.SnapshotThreshold))
+		taken = append(taken, float64(res.Snapshots.Taken))
+		installed = append(installed, float64(res.Snapshots.Installed))
+		if res.Snapshots.Installed > 0 {
+			r.RunsWithInstallSnapshot++
+		}
 		r.Faults.Add(res.Faults)
 		if !res.Pass() {
 			r.Failures = append(r.Failures, failure{Seed: res.Seed, Category: res.Category, Detail: res.Detail,
@@ -199,6 +213,9 @@ func newReport(prof sim.ChaosProfile, src bench.Source, host bench.Host, o optio
 	r.RunWallMs = newDist(runWall)
 	r.PendingEventsPeak = newDist(peak)
 	r.PendingEventsMax = sim.MaxPendingEvents
+	r.SnapshotThresholds = newDist(thresholds)
+	r.SnapshotsTakenPerRun = newDist(taken)
+	r.InstallSnapshotsPerRun = newDist(installed)
 	return r
 }
 
@@ -226,6 +243,11 @@ func (r *report) print(w io.Writer) {
 		c.Min, c.P10, c.Median, c.Max, u.Min, u.P10, u.Median, u.Max)
 	fmt.Fprintf(w, "  ops per key: max %.0f, p99 %.0f; Porcupine per run: max %.1fms, p99 %.1fms; run wall: median %.0fms, max %.0fms; peak pending events: max %.0f (budget %d)\n",
 		r.OpsPerKey.Max, r.OpsPerKey.P99, r.PorcupineMs.Max, r.PorcupineMs.P99, r.RunWallMs.Median, r.RunWallMs.Max, r.PendingEventsPeak.Max, r.PendingEventsMax)
+	if r.Profile.Cluster.SnapshotMax > 0 {
+		t, i := r.SnapshotsTakenPerRun, r.InstallSnapshotsPerRun
+		fmt.Fprintf(w, "  snapshots (threshold %d-%d): taken per run median %.0f, max %.0f; InstallSnapshots per run median %.0f, p10 %.0f, max %.0f; %d of %d runs installed at least one\n",
+			r.Profile.Cluster.SnapshotMin, r.Profile.Cluster.SnapshotMax, t.Median, t.Max, i.Median, i.P10, i.Max, r.RunsWithInstallSnapshot, r.Runs)
+	}
 }
 
 // write writes the report as indented JSON, creating the directory.

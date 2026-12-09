@@ -1,10 +1,10 @@
 {
   "schema": 1,
   "kind": "chaos",
-  "date": "2026-12-09T00:55:19+05:30",
+  "date": "2026-12-09T12:54:37+05:30",
   "source": {
-    "source_tree": "f54821f7035fa45c1085cca2c25fc0b8ac024ae3",
-    "git_commit": "cd3a5d3fc5e2fda0b971e21a98f46f5a6eb05eb2",
+    "source_tree": "f10a195a382a1c5c6cd64c9b26adf607772ff350",
+    "git_commit": "20fef976154b76083b129ee0241d8cabde1db940",
     "git_dirty": true
   },
   "host": {
@@ -142,19 +142,19 @@
     "n": 120000
   },
   "porcupine_ms": {
-    "min": 0.222,
-    "p10": 0.71,
-    "median": 1.767,
-    "p99": 56.165,
-    "max": 373.71,
+    "min": 0.237,
+    "p10": 0.643,
+    "median": 1.513,
+    "p99": 65.141,
+    "max": 262.471,
     "n": 10000
   },
   "run_wall_ms": {
-    "min": 56.479,
-    "p10": 105.421,
-    "median": 199.727,
-    "p99": 438.039,
-    "max": 678.191,
+    "min": 48.733,
+    "p10": 94.948,
+    "median": 194.964,
+    "p99": 424.802,
+    "max": 665.772,
     "n": 10000
   },
   "pending_events_peak": {
@@ -165,8 +165,33 @@
     "max": 843,
     "n": 10000
   },
+  "snapshot_threshold_per_run": {
+    "min": 0,
+    "p10": 0,
+    "median": 0,
+    "p99": 0,
+    "max": 0,
+    "n": 10000
+  },
+  "snapshots_taken_per_run": {
+    "min": 0,
+    "p10": 0,
+    "median": 0,
+    "p99": 0,
+    "max": 0,
+    "n": 10000
+  },
+  "install_snapshots_per_run": {
+    "min": 0,
+    "p10": 0,
+    "median": 0,
+    "p99": 0,
+    "max": 0,
+    "n": 10000
+  },
+  "runs_with_install_snapshot": 0,
   "pending_events_budget": 100000,
-  "wall_seconds": 256.284225708,
+  "wall_seconds": 245.390443459,
   "faults_total": {
     "crashes": [
       63480,

@@ -7,86 +7,116 @@ Generated from the JSON files in this directory; every number below is copied fr
 ### `chaos` (profile version 1, reads: log), seeds 1-10000
 
 - Command: `make chaos SEEDS=10000 PROFILE=chaos` -> `2026-12-09-chaos-chaos.json`
-- source tree `f54821f7035fa45c1085cca2c25fc0b8ac024ae3` (commit `cd3a5d3`, dirty true at run time); Apple M2, 8 cores, 8 GB RAM, macOS 26.5.2, go1.27.4; 8 worker processes; date 2026-12-09T00:55:19+05:30; wall 256.3 s
+- source tree `f10a195a382a1c5c6cd64c9b26adf607772ff350` (commit `20fef97`, dirty true at run time); Apple M2, 8 cores, 8 GB RAM, macOS 26.5.2, go1.27.4; 8 worker processes; date 2026-12-09T12:54:37+05:30; wall 245.4 s
 - Runs: 10000. PASS 10000, SAFETY_VIOLATION 0, LINEARIZABILITY_VIOLATION 0, LINEARIZABILITY_UNKNOWN 0, LIVENESS_FAILURE 0, PANIC 0. LOW_COVERAGE (< 10 completed operations): 0.
 - Completed operations per run: min 291, p10 604, median 856, p99 1442, max 2016; unknown per run: median 0, max 9
-- Operations per key history: p99 127, max 185; Porcupine per run: p99 56.2 ms, max 373.7 ms; peak pending events per run: max 843 (budget 100000)
+- Operations per key history: p99 127, max 185; Porcupine per run: p99 65.1 ms, max 262.5 ms; peak pending events per run: max 843 (budget 100000)
 - Failures: none
 - Caveats: single machine; wall times depend on the host's load; virtual time: a run's outcome depends only on seed, profile, commit and Go version
 
 ### `dup-heavy` (profile version 1, reads: log), seeds 1-10000
 
 - Command: `make chaos SEEDS=10000 PROFILE=dup-heavy` -> `2026-12-09-chaos-dup-heavy.json`
-- source tree `f54821f7035fa45c1085cca2c25fc0b8ac024ae3` (commit `cd3a5d3`, dirty true at run time); Apple M2, 8 cores, 8 GB RAM, macOS 26.5.2, go1.27.4; 8 worker processes; date 2026-12-09T01:00:15+05:30; wall 294.9 s
+- source tree `f10a195a382a1c5c6cd64c9b26adf607772ff350` (commit `20fef97`, dirty true at run time); Apple M2, 8 cores, 8 GB RAM, macOS 26.5.2, go1.27.4; 8 worker processes; date 2026-12-09T12:59:15+05:30; wall 276.5 s
 - Runs: 10000. PASS 10000, SAFETY_VIOLATION 0, LINEARIZABILITY_VIOLATION 0, LINEARIZABILITY_UNKNOWN 0, LIVENESS_FAILURE 0, PANIC 0. LOW_COVERAGE (< 10 completed operations): 0.
 - Completed operations per run: min 275, p10 487, median 647, p99 1029, max 1278; unknown per run: median 0, max 8
-- Operations per key history: p99 92, max 131; Porcupine per run: p99 49.8 ms, max 194.9 ms; peak pending events per run: max 897 (budget 100000)
+- Operations per key history: p99 92, max 131; Porcupine per run: p99 46.0 ms, max 270.0 ms; peak pending events per run: max 897 (budget 100000)
 - Failures: none
 - Caveats: single machine; wall times depend on the host's load; virtual time: a run's outcome depends only on seed, profile, commit and Go version
 
 ### `chaos-readindex` (profile version 1, reads: readindex), seeds 1-10000
 
 - Command: `make chaos SEEDS=10000 PROFILE=chaos-readindex` -> `2026-12-09-chaos-chaos-readindex.json`
-- source tree `f54821f7035fa45c1085cca2c25fc0b8ac024ae3` (commit `cd3a5d3`, dirty true at run time); Apple M2, 8 cores, 8 GB RAM, macOS 26.5.2, go1.27.4; 8 worker processes; date 2026-12-09T01:04:40+05:30; wall 264.0 s
+- source tree `f10a195a382a1c5c6cd64c9b26adf607772ff350` (commit `20fef97`, dirty true at run time); Apple M2, 8 cores, 8 GB RAM, macOS 26.5.2, go1.27.4; 8 worker processes; date 2026-12-09T13:03:30+05:30; wall 254.5 s
 - Runs: 10000. PASS 10000, SAFETY_VIOLATION 0, LINEARIZABILITY_VIOLATION 0, LINEARIZABILITY_UNKNOWN 0, LIVENESS_FAILURE 0, PANIC 0. LOW_COVERAGE (< 10 completed operations): 0.
 - Completed operations per run: min 405, p10 781, median 1103, p99 1878, max 2576; unknown per run: median 0, max 9
-- Operations per key history: p99 162, max 243; Porcupine per run: p99 65.9 ms, max 326.8 ms; peak pending events per run: max 1143 (budget 100000)
+- Operations per key history: p99 162, max 243; Porcupine per run: p99 71.1 ms, max 377.9 ms; peak pending events per run: max 1143 (budget 100000)
 - Failures: none
 - Caveats: single machine; wall times depend on the host's load; virtual time: a run's outcome depends only on seed, profile, commit and Go version
 
 ### `dup-heavy-readindex` (profile version 1, reads: readindex), seeds 1-10000
 
 - Command: `make chaos SEEDS=10000 PROFILE=dup-heavy-readindex` -> `2026-12-09-chaos-dup-heavy-readindex.json`
-- source tree `f54821f7035fa45c1085cca2c25fc0b8ac024ae3` (commit `cd3a5d3`, dirty true at run time); Apple M2, 8 cores, 8 GB RAM, macOS 26.5.2, go1.27.4; 8 worker processes; date 2026-12-09T01:09:47+05:30; wall 306.5 s
+- source tree `f10a195a382a1c5c6cd64c9b26adf607772ff350` (commit `20fef97`, dirty true at run time); Apple M2, 8 cores, 8 GB RAM, macOS 26.5.2, go1.27.4; 8 worker processes; date 2026-12-09T13:08:22+05:30; wall 291.3 s
 - Runs: 10000. PASS 10000, SAFETY_VIOLATION 0, LINEARIZABILITY_VIOLATION 0, LINEARIZABILITY_UNKNOWN 0, LIVENESS_FAILURE 0, PANIC 0. LOW_COVERAGE (< 10 completed operations): 0.
 - Completed operations per run: min 370, p10 668, median 849, p99 1301, max 1749; unknown per run: median 0, max 5
-- Operations per key history: p99 116, max 179; Porcupine per run: p99 59.4 ms, max 249.9 ms; peak pending events per run: max 1746 (budget 100000)
+- Operations per key history: p99 116, max 179; Porcupine per run: p99 52.9 ms, max 258.5 ms; peak pending events per run: max 1746 (budget 100000)
+- Failures: none
+- Caveats: single machine; wall times depend on the host's load; virtual time: a run's outcome depends only on seed, profile, commit and Go version
+
+### `snapshot` (profile version 1, reads: log, snapshots every 20-50 applied entries), seeds 1-10000
+
+- Command: `make chaos SEEDS=10000 PROFILE=snapshot` -> `2026-12-09-chaos-snapshot.json`
+- source tree `f10a195a382a1c5c6cd64c9b26adf607772ff350` (commit `20fef97`, dirty true at run time); Apple M2, 8 cores, 8 GB RAM, macOS 26.5.2, go1.27.4; 8 worker processes; date 2026-12-09T13:12:00+05:30; wall 217.2 s
+- Runs: 10000. PASS 10000, SAFETY_VIOLATION 0, LINEARIZABILITY_VIOLATION 0, LINEARIZABILITY_UNKNOWN 0, LIVENESS_FAILURE 0, PANIC 0. LOW_COVERAGE (< 10 completed operations): 0.
+- Completed operations per run: min 288, p10 607, median 857, p99 1487, max 1992; unknown per run: median 0, max 10
+- Operations per key history: p99 129, max 191; Porcupine per run: p99 51.8 ms, max 263.8 ms; peak pending events per run: max 890 (budget 100000)
+- Snapshots: taken per run median 109, max 325; **InstallSnapshots per run: median 20, p10 13, min 4, max 50**; 10000 of 10000 runs installed at least one
+- Failures: none
+- Caveats: single machine; wall times depend on the host's load; virtual time: a run's outcome depends only on seed, profile, commit and Go version
+
+### `snapshot-readindex` (profile version 1, reads: readindex, snapshots every 20-50 applied entries), seeds 1-10000
+
+- Command: `make chaos SEEDS=10000 PROFILE=snapshot-readindex` -> `2026-12-09-chaos-snapshot-readindex.json`
+- source tree `f10a195a382a1c5c6cd64c9b26adf607772ff350` (commit `20fef97`, dirty true at run time); Apple M2, 8 cores, 8 GB RAM, macOS 26.5.2, go1.27.4; 8 worker processes; date 2026-12-09T13:15:54+05:30; wall 233.5 s
+- Runs: 10000. PASS 10000, SAFETY_VIOLATION 0, LINEARIZABILITY_VIOLATION 0, LINEARIZABILITY_UNKNOWN 0, LIVENESS_FAILURE 0, PANIC 0. LOW_COVERAGE (< 10 completed operations): 0.
+- Completed operations per run: min 397, p10 773, median 1101, p99 1864, max 2417; unknown per run: median 0, max 8
+- Operations per key history: p99 162, max 226; Porcupine per run: p99 65.7 ms, max 241.7 ms; peak pending events per run: max 1233 (budget 100000)
+- Snapshots: taken per run median 64, max 217; **InstallSnapshots per run: median 13, p10 8, min 1, max 42**; 10000 of 10000 runs installed at least one
 - Failures: none
 - Caveats: single machine; wall times depend on the host's load; virtual time: a run's outcome depends only on seed, profile, commit and Go version
 
 ## Harness self-test (docs/PLAN.md §7.6)
 
-- Command: `make harness-selftest` -> `2026-12-09-selftest.json`; seeds 1-50 on chaos, dup-heavy, chaos-readindex, dup-heavy-readindex
-- source tree `f54821f7035fa45c1085cca2c25fc0b8ac024ae3` (commit `cd3a5d3`, dirty true at run time); Apple M2, 8 cores, 8 GB RAM, macOS 26.5.2, go1.27.4; date 2026-12-09T01:09:51+05:30; wall 82.7 s
+- Command: `make harness-selftest` -> `2026-12-09-selftest.json`; seeds 1-50 on chaos, dup-heavy, chaos-readindex, dup-heavy-readindex, snapshot, snapshot-readindex
+- source tree `f10a195a382a1c5c6cd64c9b26adf607772ff350` (commit `20fef97`, dirty true at run time); Apple M2, 8 cores, 8 GB RAM, macOS 26.5.2, go1.27.4; date 2026-12-09T13:15:56+05:30; wall 135.2 s
 - Control (no knob) `chaos`: 50 of 50 PASS
 - Control (no knob) `dup-heavy`: 50 of 50 PASS
 - Control (no knob) `chaos-readindex`: 50 of 50 PASS
 - Control (no knob) `dup-heavy-readindex`: 50 of 50 PASS
-- (a) all checks: 8 of 10 injected bugs caught by the generic chaos profile (seeds 1-50)
-- (b) end-to-end only: 7 of 10 injected bugs caught by the generic chaos profile end-to-end only, without the driver-level checks (seeds 1-50)
-- "The generic chaos profile" is `chaos` or `chaos-readindex` (the same profile in either read mode). A run stopped by the event budget is counted as **storm**, never as a catch.
+- Control (no knob) `snapshot`: 50 of 50 PASS
+- Control (no knob) `snapshot-readindex`: 50 of 50 PASS
+- (a) all checks: 10 of 12 injected bugs caught by the generic chaos profile (seeds 1-50)
+- (b) end-to-end only: 9 of 12 injected bugs caught by the generic chaos profile end-to-end only, without the driver-level checks (seeds 1-50)
+- "The generic chaos profile" is `chaos`, `chaos-readindex`, `snapshot` or `snapshot-readindex` (the same generic profile in either read mode, without or with snapshots; a ReadIndex knob can only be caught with ReadIndex reads, a snapshot knob only with snapshots). A run stopped by the event budget is counted as **storm**, never as a catch.
 
 ### (a) all checks
 
-| Knob | Pitfall | chaos | dup-heavy | chaos-readindex | dup-heavy-readindex |
-|---|---|---|---|---|---|
-| SkipVotePersist | P1 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 |
-| SkipTermPersist | P2 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 |
-| CommitOldTerm | P3 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 |
-| NaiveUpToDate | P4 | 40/50 (80%), storm 0: SAFETY_VIOLATION(VoteUpToDate) 40 | 44/50 (88%), storm 0: SAFETY_VIOLATION(VoteUpToDate) 44 | 31/50 (62%), storm 0: SAFETY_VIOLATION(VoteUpToDate) 31 | 34/50 (68%), storm 0: SAFETY_VIOLATION(VoteUpToDate) 34 |
-| AcceptStaleReplies | P7 | 0/50 (0%), storm 0 | 1/50 (2%), storm 0: SAFETY_VIOLATION(ElectionSafety) 1 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 |
-| AlwaysTruncate | P8 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 50 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 50 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 49, SAFETY_VIOLATION(LeaderCompleteness) 1 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 50 |
-| StaleLocalRead | P16 | 37/50 (74%), storm 0: LINEARIZABILITY_VIOLATION 37 | 38/50 (76%), storm 0: LINEARIZABILITY_VIOLATION 38 | 38/50 (76%), storm 0: LINEARIZABILITY_VIOLATION 38 | 35/50 (70%), storm 0: LINEARIZABILITY_VIOLATION 35 |
-| NoDedup | P21 | 49/50 (98%), storm 0: LINEARIZABILITY_VIOLATION 49 | 50/50 (100%), storm 0: LINEARIZABILITY_VIOLATION 50 | 50/50 (100%), storm 0: LINEARIZABILITY_VIOLATION 50 | 50/50 (100%), storm 0: LINEARIZABILITY_VIOLATION 50 |
-| FsyncOff | P20 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 |
-| ReadIndexBeforeNoop | P17 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 2/50 (4%), storm 0: LINEARIZABILITY_VIOLATION 2 | 1/50 (2%), storm 0: LINEARIZABILITY_VIOLATION 1 |
+| Knob | Pitfall | chaos | dup-heavy | chaos-readindex | dup-heavy-readindex | snapshot | snapshot-readindex |
+|---|---|---|---|---|---|---|---|
+| SkipVotePersist | P1 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 |
+| SkipTermPersist | P2 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 |
+| CommitOldTerm | P3 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 |
+| NaiveUpToDate | P4 | 40/50 (80%), storm 0: SAFETY_VIOLATION(VoteUpToDate) 40 | 44/50 (88%), storm 0: SAFETY_VIOLATION(VoteUpToDate) 44 | 31/50 (62%), storm 0: SAFETY_VIOLATION(VoteUpToDate) 31 | 34/50 (68%), storm 0: SAFETY_VIOLATION(VoteUpToDate) 34 | 35/50 (70%), storm 0: SAFETY_VIOLATION(VoteUpToDate) 35 | 26/50 (52%), storm 0: SAFETY_VIOLATION(VoteUpToDate) 26 |
+| AcceptStaleReplies | P7 | 0/50 (0%), storm 0 | 1/50 (2%), storm 0: SAFETY_VIOLATION(ElectionSafety) 1 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 |
+| AlwaysTruncate | P8 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 50 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 50 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 49, SAFETY_VIOLATION(LeaderCompleteness) 1 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 50 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 49, SAFETY_VIOLATION(LeaderCompleteness) 1 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 50 |
+| StaleLocalRead | P16 | 37/50 (74%), storm 0: LINEARIZABILITY_VIOLATION 37 | 38/50 (76%), storm 0: LINEARIZABILITY_VIOLATION 38 | 38/50 (76%), storm 0: LINEARIZABILITY_VIOLATION 38 | 35/50 (70%), storm 0: LINEARIZABILITY_VIOLATION 35 | 32/50 (64%), storm 0: LINEARIZABILITY_VIOLATION 32 | 37/50 (74%), storm 0: LINEARIZABILITY_VIOLATION 37 |
+| NoDedup | P21 | 49/50 (98%), storm 0: LINEARIZABILITY_VIOLATION 49 | 50/50 (100%), storm 0: LINEARIZABILITY_VIOLATION 50 | 50/50 (100%), storm 0: LINEARIZABILITY_VIOLATION 50 | 50/50 (100%), storm 0: LINEARIZABILITY_VIOLATION 50 | 48/50 (96%), storm 0: LINEARIZABILITY_VIOLATION 48 | 50/50 (100%), storm 0: LINEARIZABILITY_VIOLATION 50 |
+| FsyncOff | P20 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(PersistenceOrdering) 50 |
+| ReadIndexBeforeNoop | P17 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 2/50 (4%), storm 0: LINEARIZABILITY_VIOLATION 2 | 1/50 (2%), storm 0: LINEARIZABILITY_VIOLATION 1 | 0/50 (0%), storm 0 | 3/50 (6%), storm 0: LINEARIZABILITY_VIOLATION 3 |
+| SnapshotWithoutSessions | P14 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 36/50 (72%), storm 0: LINEARIZABILITY_VIOLATION 1, SAFETY_VIOLATION(ReplicaConvergence) 1, SAFETY_VIOLATION(StateMachineSafety) 34 | 20/50 (40%), storm 0: LINEARIZABILITY_VIOLATION 2, SAFETY_VIOLATION(ReplicaConvergence) 7, SAFETY_VIOLATION(StateMachineSafety) 11 |
+| InstallOlderSnapshot | P18 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 50/50 (100%), storm 0: SAFETY_VIOLATION(ApplyOrder) 42, SAFETY_VIOLATION(CommitMonotonicity) 8 | 50/50 (100%), storm 0: SAFETY_VIOLATION(ApplyOrder) 41, SAFETY_VIOLATION(CommitMonotonicity) 9 |
 
 ### (b) end-to-end only
 
-| Knob | Pitfall | chaos | dup-heavy | chaos-readindex | dup-heavy-readindex |
-|---|---|---|---|---|---|
-| SkipVotePersist | P1 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 |
-| SkipTermPersist | P2 | 50/50 (100%), storm 0: SAFETY_VIOLATION(TermMonotonicity) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(TermMonotonicity) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(TermMonotonicity) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(TermMonotonicity) 50 |
-| CommitOldTerm | P3 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 |
-| NaiveUpToDate | P4 | 12/50 (24%), storm 0: SAFETY_VIOLATION(LeaderCompleteness) 12 | 16/50 (32%), storm 0: SAFETY_VIOLATION(LeaderCompleteness) 16 | 14/50 (28%), storm 0: SAFETY_VIOLATION(LeaderCompleteness) 14 | 15/50 (30%), storm 0: SAFETY_VIOLATION(LeaderCompleteness) 15 |
-| AcceptStaleReplies | P7 | 0/50 (0%), storm 0 | 1/50 (2%), storm 0: SAFETY_VIOLATION(ElectionSafety) 1 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 |
-| AlwaysTruncate | P8 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 50 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 50 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 49, SAFETY_VIOLATION(LeaderCompleteness) 1 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 50 |
-| StaleLocalRead | P16 | 37/50 (74%), storm 0: LINEARIZABILITY_VIOLATION 37 | 38/50 (76%), storm 0: LINEARIZABILITY_VIOLATION 38 | 38/50 (76%), storm 0: LINEARIZABILITY_VIOLATION 38 | 35/50 (70%), storm 0: LINEARIZABILITY_VIOLATION 35 |
-| NoDedup | P21 | 49/50 (98%), storm 0: LINEARIZABILITY_VIOLATION 49 | 50/50 (100%), storm 0: LINEARIZABILITY_VIOLATION 50 | 50/50 (100%), storm 0: LINEARIZABILITY_VIOLATION 50 | 50/50 (100%), storm 0: LINEARIZABILITY_VIOLATION 50 |
-| FsyncOff | P20 | 14/50 (28%), storm 0: SAFETY_VIOLATION(TermMonotonicity) 14 | 19/50 (38%), storm 0: LIVENESS_FAILURE(cluster did not catch up or clients did not finish) 1, SAFETY_VIOLATION(TermMonotonicity) 18 | 14/50 (28%), storm 0: LIVENESS_FAILURE(cluster did not catch up or clients did not finish) 4, SAFETY_VIOLATION(TermMonotonicity) 10 | 20/50 (40%), storm 0: LIVENESS_FAILURE(cluster did not catch up or clients did not finish) 1, SAFETY_VIOLATION(LeaderCompleteness) 1, SAFETY_VIOLATION(TermMonotonicity) 18 |
-| ReadIndexBeforeNoop | P17 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 2/50 (4%), storm 0: LINEARIZABILITY_VIOLATION 2 | 1/50 (2%), storm 0: LINEARIZABILITY_VIOLATION 1 |
+| Knob | Pitfall | chaos | dup-heavy | chaos-readindex | dup-heavy-readindex | snapshot | snapshot-readindex |
+|---|---|---|---|---|---|---|---|
+| SkipVotePersist | P1 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 |
+| SkipTermPersist | P2 | 50/50 (100%), storm 0: SAFETY_VIOLATION(TermMonotonicity) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(TermMonotonicity) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(TermMonotonicity) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(TermMonotonicity) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(TermMonotonicity) 50 | 50/50 (100%), storm 0: SAFETY_VIOLATION(TermMonotonicity) 50 |
+| CommitOldTerm | P3 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 |
+| NaiveUpToDate | P4 | 12/50 (24%), storm 0: SAFETY_VIOLATION(LeaderCompleteness) 12 | 16/50 (32%), storm 0: SAFETY_VIOLATION(LeaderCompleteness) 16 | 14/50 (28%), storm 0: SAFETY_VIOLATION(LeaderCompleteness) 14 | 15/50 (30%), storm 0: SAFETY_VIOLATION(LeaderCompleteness) 15 | 17/50 (34%), storm 0: SAFETY_VIOLATION(LeaderCompleteness) 17 | 14/50 (28%), storm 0: SAFETY_VIOLATION(LeaderCompleteness) 14 |
+| AcceptStaleReplies | P7 | 0/50 (0%), storm 0 | 1/50 (2%), storm 0: SAFETY_VIOLATION(ElectionSafety) 1 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 |
+| AlwaysTruncate | P8 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 50 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 50 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 49, SAFETY_VIOLATION(LeaderCompleteness) 1 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 50 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 49, SAFETY_VIOLATION(LeaderCompleteness) 1 | 50/50 (100%), storm 0: PANIC(raft: invariant violated: node N would truncate committed entry N) 50 |
+| StaleLocalRead | P16 | 37/50 (74%), storm 0: LINEARIZABILITY_VIOLATION 37 | 38/50 (76%), storm 0: LINEARIZABILITY_VIOLATION 38 | 38/50 (76%), storm 0: LINEARIZABILITY_VIOLATION 38 | 35/50 (70%), storm 0: LINEARIZABILITY_VIOLATION 35 | 32/50 (64%), storm 0: LINEARIZABILITY_VIOLATION 32 | 37/50 (74%), storm 0: LINEARIZABILITY_VIOLATION 37 |
+| NoDedup | P21 | 49/50 (98%), storm 0: LINEARIZABILITY_VIOLATION 49 | 50/50 (100%), storm 0: LINEARIZABILITY_VIOLATION 50 | 50/50 (100%), storm 0: LINEARIZABILITY_VIOLATION 50 | 50/50 (100%), storm 0: LINEARIZABILITY_VIOLATION 50 | 48/50 (96%), storm 0: LINEARIZABILITY_VIOLATION 48 | 50/50 (100%), storm 0: LINEARIZABILITY_VIOLATION 50 |
+| FsyncOff | P20 | 14/50 (28%), storm 0: SAFETY_VIOLATION(TermMonotonicity) 14 | 19/50 (38%), storm 0: LIVENESS_FAILURE(cluster did not catch up or clients did not finish) 1, SAFETY_VIOLATION(TermMonotonicity) 18 | 14/50 (28%), storm 0: LIVENESS_FAILURE(cluster did not catch up or clients did not finish) 4, SAFETY_VIOLATION(TermMonotonicity) 10 | 20/50 (40%), storm 0: LIVENESS_FAILURE(cluster did not catch up or clients did not finish) 1, SAFETY_VIOLATION(LeaderCompleteness) 1, SAFETY_VIOLATION(TermMonotonicity) 18 | 18/50 (36%), storm 0: LIVENESS_FAILURE(cluster did not catch up or clients did not finish) 1, SAFETY_VIOLATION(TermMonotonicity) 17 | 18/50 (36%), storm 0: LIVENESS_FAILURE(cluster did not catch up or clients did not finish) 1, SAFETY_VIOLATION(TermMonotonicity) 17 |
+| ReadIndexBeforeNoop | P17 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 2/50 (4%), storm 0: LINEARIZABILITY_VIOLATION 2 | 1/50 (2%), storm 0: LINEARIZABILITY_VIOLATION 1 | 0/50 (0%), storm 0 | 3/50 (6%), storm 0: LINEARIZABILITY_VIOLATION 3 |
+| SnapshotWithoutSessions | P14 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 36/50 (72%), storm 0: LINEARIZABILITY_VIOLATION 1, SAFETY_VIOLATION(ReplicaConvergence) 1, SAFETY_VIOLATION(StateMachineSafety) 34 | 20/50 (40%), storm 0: LINEARIZABILITY_VIOLATION 2, SAFETY_VIOLATION(ReplicaConvergence) 7, SAFETY_VIOLATION(StateMachineSafety) 11 |
+| InstallOlderSnapshot | P18 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 0/50 (0%), storm 0 | 50/50 (100%), storm 0: SAFETY_VIOLATION(ApplyOrder) 42, SAFETY_VIOLATION(CommitMonotonicity) 8 | 50/50 (100%), storm 0: SAFETY_VIOLATION(ApplyOrder) 41, SAFETY_VIOLATION(CommitMonotonicity) 9 |
 
 Knobs below the 20% floor on every generic profile with all checks on: CommitOldTerm (tailored test: internal/raft TestHarnessCatches_TailoredFigure8_CommitOldTerm), AcceptStaleReplies (tailored test: internal/raft TestHarnessCatches_TailoredStaleVote_AcceptStaleReplies), ReadIndexBeforeNoop (tailored test: internal/raft TestHarnessCatches_TailoredNewLeader_ReadIndexBeforeNoop).
+
+> **Chunk 7:** the chaos and self-test files above were produced on the tree of the chunk-7 final commit (snapshots, transport fixes). The benchmark and failover files below are unchanged from chunk 6: they were measured on the chunk-6 tree, before snapshots and the chunk-7 transport fixes, and verify against chunk-6 commits; chunk 9 reruns them.
 
 ## Benchmarks (docs/PLAN.md §8)
 

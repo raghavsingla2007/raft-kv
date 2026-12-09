@@ -335,3 +335,43 @@ func TestStep_RejectsInvalidSnapshotMessages(t *testing.T) {
 		}
 	}
 }
+
+// TestRegression_EntriesPersistedAcrossASnapshotInstallBecomeStable: a
+// follower hands entries to the driver in a Ready (its sync pending),
+// then installs a snapshot that covers some of them and keeps the rest
+// (rule 6), and only then does the driver finish that Ready. The kept
+// entries are durable and must count as stable, or the follower never
+// applies anything after the snapshot: the chaos seed
+// testdata/seeds/stable-index-across-snapshot-install.txt (snapshot seed
+// 180) ended with a leader stuck at applied 826 below commit 1000, because
+// stableAfter stopped at the first persisted entry the snapshot had
+// compacted and the snapshot's own Ready raised stableTo only to its
+// index.
+func TestRegression_EntriesPersistedAcrossASnapshotInstallBecomeStable(t *testing.T) {
+	n := newFollower(t, 1, logOf(1, 1, 1))
+	d := &durableState{hs: HardState{Term: 1}, ents: logOf(1, 1, 1)}
+	more := logOf(1, 1, 1, 1, 1, 1)[3:] // 4..6
+	mustStep(t, n, Message{Type: MsgApp, From: 2, To: 1, Term: 1, PrevLogIndex: 3, PrevLogTerm: 1, Entries: more, LeaderCommit: 3})
+	rd := n.Ready() // hands 4..6; the sync is pending
+	if len(rd.Entries) != 3 {
+		t.Fatalf("Ready entries %v, want 4..6", rd.Entries)
+	}
+	mustStep(t, n, snapMsg(1, 5, 1)) // covers 4 and 5, keeps 6
+	d.persist(rd)
+	n.Advance(rd) // the sync of 4..6 completes
+	handOver(t, n, d)
+	if n.applied != 5 || n.log.stableTo != 6 {
+		t.Fatalf("after the snapshot: applied %d, stableTo %d; want 5 and 6 (entry 6 is durable)", n.applied, n.log.stableTo)
+	}
+	ents := []Entry{{Index: 7, Term: 1, Data: []byte("x")}}
+	mustStep(t, n, Message{Type: MsgApp, From: 2, To: 1, Term: 1, PrevLogIndex: 6, PrevLogTerm: 1, Entries: ents, LeaderCommit: 7})
+	var applied []uint64
+	for n.HasReady() {
+		for _, e := range handOver(t, n, d).CommittedEntries {
+			applied = append(applied, e.Index)
+		}
+	}
+	if !slices.Equal(applied, []uint64{6, 7}) {
+		t.Fatalf("applied %v after the snapshot, want [6 7]", applied)
+	}
+}

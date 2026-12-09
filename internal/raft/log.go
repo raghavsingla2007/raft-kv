@@ -159,7 +159,12 @@ func (l *raftLog) takeUnstable() []Entry {
 
 // stableAfter marks persisted entries as durable. Only a contiguous prefix
 // that still matches the log (same index and term) counts: entries that were
-// truncated while the Ready was outstanding do not.
+// truncated while the Ready was outstanding do not. Entries a snapshot
+// installed meanwhile covers count as stable (they are durable, and the
+// snapshot holds them), so the scan goes on to the entries after the
+// snapshot that the log kept (Fig. 13 rule 6); stopping at them left a
+// kept, durable entry unstable forever, and nothing after the snapshot was
+// ever applied (TestRegression_EntriesPersistedAcrossASnapshotInstallBecomeStable).
 func (l *raftLog) stableAfter(persisted []Entry) {
 	for _, e := range persisted {
 		if e.Index <= l.stableTo {
@@ -167,6 +172,10 @@ func (l *raftLog) stableAfter(persisted []Entry) {
 		}
 		if e.Index != l.stableTo+1 {
 			return
+		}
+		if e.Index <= l.snapIndex {
+			l.stableTo = e.Index
+			continue
 		}
 		if t, ok := l.term(e.Index); !ok || t != e.Term {
 			return

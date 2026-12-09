@@ -18,6 +18,7 @@ import (
 	"github.com/raghavsingla2007/raft-kv/internal/kv"
 	"github.com/raghavsingla2007/raft-kv/internal/raft"
 	"github.com/raghavsingla2007/raft-kv/internal/storage"
+	"github.com/raghavsingla2007/raft-kv/internal/transport"
 )
 
 // Defaults for Config fields left at zero (docs/PLAN.md §4.5, §5.4, D9).
@@ -56,6 +57,9 @@ type Config struct {
 	// of through the log (docs/PLAN.md §5.3); a request can also ask for
 	// it (KVRequest.read_index).
 	ReadIndex bool
+	// PeerStats, if non-nil, returns the transport's per-peer counters,
+	// for the dropped-message metrics.
+	PeerStats func() map[raft.ID]transport.PeerStats
 	// Logf, if non-nil, receives diagnostics.
 	Logf func(format string, args ...any)
 }
@@ -65,6 +69,9 @@ type NodeStatus struct {
 	raft.Status
 	// AppliedIndex is the last index applied to the KV state machine.
 	AppliedIndex uint64
+	// Metrics cover the window since the node started or since the last
+	// StatusAndReset.
+	Metrics Metrics
 }
 
 // ErrStopped is returned for requests made after the node stopped.
@@ -73,6 +80,20 @@ var ErrStopped = errors.New("server: node stopped")
 type proposal struct {
 	cmd   []byte
 	reply chan Response
+}
+
+// inbound is a message from a peer with its arrival time at the
+// transport.
+type inbound struct {
+	m  raft.Message
+	at time.Time
+}
+
+// statusRequest asks the driver for its status; reset starts a new
+// metrics window after the answer.
+type statusRequest struct {
+	reset bool
+	reply chan NodeStatus
 }
 
 // Server drives one Raft node. Create it with New, run it with Run, and
@@ -87,10 +108,12 @@ type Server struct {
 	reads   []readWait
 	readSeq uint64
 
-	recvc   chan raft.Message
+	met *metrics
+
+	recvc   chan inbound
 	propc   chan proposal
 	readc   chan readRequest
-	statusc chan chan NodeStatus
+	statusc chan statusRequest
 	done    chan struct{}
 	err     error // why Run returned; read after done is closed
 }
@@ -132,10 +155,11 @@ func New(cfg Config) (*Server, error) {
 	}
 	return &Server{
 		cfg: cfg, rn: rn, sm: kv.New(),
-		recvc:   make(chan raft.Message, inboxSize),
+		met:     newMetrics(time.Duration(cfg.ElectionTicks)*cfg.TickInterval, cfg.PeerStats),
+		recvc:   make(chan inbound, inboxSize),
 		propc:   make(chan proposal, maxBatch),
 		readc:   make(chan readRequest, maxBatch),
-		statusc: make(chan chan NodeStatus),
+		statusc: make(chan statusRequest),
 		done:    make(chan struct{}),
 	}, nil
 }
@@ -174,11 +198,16 @@ func (s *Server) Run(ctx context.Context) error {
 			s.propose(p)
 		case r := <-s.readc:
 			s.startRead(r)
-		case reply := <-s.statusc:
-			reply <- NodeStatus{Status: s.rn.Status(), AppliedIndex: s.applied}
+		case req := <-s.statusc:
+			now := time.Now()
+			req.reply <- NodeStatus{Status: s.rn.Status(), AppliedIndex: s.applied, Metrics: s.met.snapshot(now)}
+			if req.reset {
+				s.met.reset(now)
+			}
 			continue
 		}
 		s.drain()
+		s.met.observe(s.rn.Status())
 		if err := s.handleReady(); err != nil {
 			s.stop(err)
 			return err
@@ -204,8 +233,9 @@ func (s *Server) drain() {
 	}
 }
 
-func (s *Server) step(m raft.Message) {
-	if err := s.rn.Step(m); err != nil {
+func (s *Server) step(in inbound) {
+	s.met.arrived(in.m, in.at)
+	if err := s.rn.Step(in.m); err != nil {
 		s.logf("server: node %d: dropping message: %v", s.cfg.ID, err)
 	}
 }
@@ -233,10 +263,12 @@ func (s *Server) propose(p proposal) {
 func (s *Server) handleReady() error {
 	for s.rn.HasReady() {
 		rd := s.rn.Ready()
+		begin := time.Now()
 		if rd.MustPersist() {
 			if err := s.cfg.Storage.Save(rd.HardState, rd.TruncateFrom, rd.Entries, rd.Snapshot); err != nil {
 				return fmt.Errorf("server: node %d: storage failed, stopping: %w", s.cfg.ID, err)
 			}
+			s.met.save(time.Since(begin))
 		}
 		if len(rd.Messages) > 0 {
 			s.cfg.Send(rd.Messages)
@@ -256,6 +288,7 @@ func (s *Server) handleReady() error {
 			s.serveReads(rd.ReadStates)
 		}
 		s.rn.Advance(rd)
+		s.met.ready(time.Since(begin))
 	}
 	return nil
 }
@@ -298,7 +331,7 @@ func (s *Server) stop(err error) {
 // full, until ctx is done or the node stops.
 func (s *Server) Step(ctx context.Context, m raft.Message) error {
 	select {
-	case s.recvc <- m:
+	case s.recvc <- inbound{m: m, at: time.Now()}:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -342,11 +375,16 @@ func (s *Server) Do(ctx context.Context, c kv.Command) (Response, error) {
 	}
 }
 
-// Status returns the node's state.
-func (s *Server) Status(ctx context.Context) (NodeStatus, error) {
+// Status returns the node's state and the metrics of the current window.
+func (s *Server) Status(ctx context.Context) (NodeStatus, error) { return s.status(ctx, false) }
+
+// StatusAndReset is Status, and then starts a new metrics window.
+func (s *Server) StatusAndReset(ctx context.Context) (NodeStatus, error) { return s.status(ctx, true) }
+
+func (s *Server) status(ctx context.Context, reset bool) (NodeStatus, error) {
 	reply := make(chan NodeStatus, 1)
 	select {
-	case s.statusc <- reply:
+	case s.statusc <- statusRequest{reset: reset, reply: reply}:
 	case <-ctx.Done():
 		return NodeStatus{}, ctx.Err()
 	case <-s.done:

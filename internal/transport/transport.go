@@ -84,7 +84,20 @@ type PeerStats struct {
 	// Failures counts failed stream opens and sends (each followed by a
 	// backoff and a reconnect).
 	Failures uint64
+	// DroppedByType splits Dropped by message type and reason.
+	DroppedByType []TypeDrops
 }
+
+// TypeDrops counts the dropped messages of one type: QueueFull found the
+// peer's send queue full; StreamFailed were in flight or queued when the
+// stream failed.
+type TypeDrops struct {
+	Type                    raft.MessageType
+	QueueFull, StreamFailed uint64
+}
+
+// numTypes bounds raft.MessageType values for the per-type counters.
+const numTypes = int(raft.MsgSnapResp) + 1
 
 // Transport sends Raft messages to peers and receives them from peers.
 //
@@ -107,6 +120,22 @@ type peer struct {
 	addr  string
 	queue chan raft.Message
 	stats struct{ sent, dropped, failures atomic.Uint64 }
+	// queueFull and streamFailed count drops by message type.
+	queueFull, streamFailed [numTypes]atomic.Uint64
+}
+
+// drop counts one dropped message; full tells whether the queue was full.
+func (p *peer) drop(m raft.Message, full bool) {
+	p.stats.dropped.Add(1)
+	t := int(m.Type)
+	if t < 0 || t >= numTypes {
+		t = 0
+	}
+	if full {
+		p.queueFull[t].Add(1)
+	} else {
+		p.streamFailed[t].Add(1)
+	}
 }
 
 // New starts a Transport and its sender goroutines. Connections are made
@@ -161,7 +190,7 @@ func (t *Transport) Send(msgs []raft.Message) {
 		select {
 		case p.queue <- m:
 		default:
-			p.stats.dropped.Add(1)
+			p.drop(m, true)
 		}
 	}
 }
@@ -172,7 +201,22 @@ func (t *Transport) Stats(id raft.ID) PeerStats {
 	if !ok {
 		return PeerStats{}
 	}
-	return PeerStats{Sent: p.stats.sent.Load(), Dropped: p.stats.dropped.Load(), Failures: p.stats.failures.Load()}
+	st := PeerStats{Sent: p.stats.sent.Load(), Dropped: p.stats.dropped.Load(), Failures: p.stats.failures.Load()}
+	for t := range numTypes {
+		if f, sf := p.queueFull[t].Load(), p.streamFailed[t].Load(); f+sf > 0 {
+			st.DroppedByType = append(st.DroppedByType, TypeDrops{Type: raft.MessageType(t), QueueFull: f, StreamFailed: sf})
+		}
+	}
+	return st
+}
+
+// AllStats returns the traffic counters of every peer.
+func (t *Transport) AllStats() map[raft.ID]PeerStats {
+	out := make(map[raft.ID]PeerStats, len(t.peers))
+	for id := range t.peers {
+		out[id] = t.Stats(id)
+	}
+	return out
 }
 
 // Close stops the sender goroutines and closes their connections.
@@ -208,8 +252,8 @@ func (t *Transport) runPeer(p *peer) {
 		t.logf("transport: peer %d at %q: %v", p.id, p.addr, err)
 		for {
 			select {
-			case <-p.queue:
-				p.stats.dropped.Add(1)
+			case m := <-p.queue:
+				p.drop(m, false)
 			case <-t.ctx.Done():
 				return
 			}
@@ -237,8 +281,8 @@ func (t *Transport) runPeer(p *peer) {
 		// What queued up while the peer was unreachable is stale.
 		for drained := false; !drained; {
 			select {
-			case <-p.queue:
-				p.stats.dropped.Add(1)
+			case m := <-p.queue:
+				p.drop(m, false)
 			default:
 				drained = true
 			}
@@ -261,14 +305,20 @@ func (t *Transport) stream(client pb.RaftClient, p *peer) error {
 	}
 	s, err := client.Stream(ctx)
 	if err != nil {
-		p.stats.dropped.Add(1)
+		p.drop(first, false)
 		return err
 	}
 	pending := []raft.Message{first}
 	for {
-		batch, n, rest := t.batch(pending, p)
+		batch, msgs, rest := t.batch(pending, p)
+		n := len(msgs)
 		if err := s.Send(batch); err != nil {
-			p.stats.dropped.Add(uint64(n + len(rest)))
+			for _, m := range msgs {
+				p.drop(m, false)
+			}
+			for _, m := range rest {
+				p.drop(m, false)
+			}
 			if errors.Is(err, io.EOF) {
 				// The server ended the stream; its status says why.
 				_, err = s.CloseAndRecv()
@@ -292,13 +342,13 @@ func (t *Transport) stream(client pb.RaftClient, p *peer) error {
 
 // batch builds one MessageBatch from pending plus whatever else is queued
 // for p right now, in order, up to MaxBatchBytes (a single larger message
-// goes alone). It returns the batch, the number of messages in it, and the
-// messages that did not fit, which open the next batch. A message that
-// cannot be encoded is dropped.
-func (t *Transport) batch(pending []raft.Message, p *peer) (*pb.MessageBatch, int, []raft.Message) {
+// goes alone). It returns the batch, the messages in it, and the messages
+// that did not fit, which open the next batch. A message that cannot be
+// encoded is dropped.
+func (t *Transport) batch(pending []raft.Message, p *peer) (*pb.MessageBatch, []raft.Message, []raft.Message) {
 	b := &pb.MessageBatch{}
 	size := 0
-	var rest []raft.Message
+	var in, rest []raft.Message
 	add := func(m raft.Message) {
 		if len(rest) > 0 {
 			rest = append(rest, m)
@@ -306,7 +356,7 @@ func (t *Transport) batch(pending []raft.Message, p *peer) (*pb.MessageBatch, in
 		}
 		pm, err := ToProto(m)
 		if err != nil {
-			p.stats.dropped.Add(1)
+			p.drop(m, false)
 			t.logf("transport: dropping message to %d: %v", p.id, err)
 			return
 		}
@@ -316,6 +366,7 @@ func (t *Transport) batch(pending []raft.Message, p *peer) (*pb.MessageBatch, in
 			return
 		}
 		b.Messages = append(b.Messages, pm)
+		in = append(in, m)
 		size += sz
 	}
 	for _, m := range pending {
@@ -326,10 +377,10 @@ func (t *Transport) batch(pending []raft.Message, p *peer) (*pb.MessageBatch, in
 		case m := <-p.queue:
 			add(m)
 		default:
-			return b, len(b.Messages), rest
+			return b, in, rest
 		}
 	}
-	return b, len(b.Messages), rest
+	return b, in, rest
 }
 
 func (t *Transport) logf(format string, args ...any) {

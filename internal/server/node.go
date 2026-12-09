@@ -98,6 +98,7 @@ func StartNode(cfg NodeConfig) (*Node, error) {
 		ID: cfg.ID, Peers: ids, Storage: wal, Send: tr.Send,
 		TickInterval: cfg.TickInterval, ElectionTicks: cfg.ElectionTicks, HeartbeatTicks: cfg.HeartbeatTicks,
 		RequestTimeout: cfg.RequestTimeout, ReadIndex: cfg.ReadIndex, Logf: cfg.Logf,
+		PeerStats: tr.AllStats,
 	})
 	if err != nil {
 		tr.Close()

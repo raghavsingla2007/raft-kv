@@ -2,6 +2,7 @@ package transport
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -167,5 +168,37 @@ func TestConnectBackoff_CappedBelowTheElectionTimeout(t *testing.T) {
 	tr := newTransport(t, Config{ID: 1, Peers: map[raft.ID]string{2: "127.0.0.1:1"}})
 	if tr.cfg.BackoffMax != DefaultBackoffMax {
 		t.Fatalf("default BackoffMax %v, want %v", tr.cfg.BackoffMax, DefaultBackoffMax)
+	}
+}
+
+// TestTransport_CountsDropsByType: drops are split by message type and by
+// reason (a full queue here; the peer is unreachable).
+func TestTransport_CountsDropsByType(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := lis.Addr().String()
+	lis.Close()
+	tr := newTransport(t, Config{ID: 1, Peers: map[raft.ID]string{2: addr}, QueueSize: 1})
+	for range 50 {
+		tr.Send([]raft.Message{{Type: raft.MsgApp, From: 1, To: 2, Term: 1}, {Type: raft.MsgVote, From: 1, To: 2, Term: 1}})
+	}
+	st := tr.Stats(2)
+	var full, failed uint64
+	types := map[raft.MessageType]bool{}
+	for _, d := range st.DroppedByType {
+		full += d.QueueFull
+		failed += d.StreamFailed
+		types[d.Type] = true
+	}
+	if full == 0 || !types[raft.MsgApp] || !types[raft.MsgVote] {
+		t.Fatalf("drops by type %+v: want queue-full drops of both types", st.DroppedByType)
+	}
+	if full+failed != st.Dropped {
+		t.Fatalf("drops by type add up to %d, Dropped is %d", full+failed, st.Dropped)
+	}
+	if all := tr.AllStats(); len(all) != 1 || all[2].Dropped < st.Dropped {
+		t.Fatalf("AllStats %+v", all)
 	}
 }

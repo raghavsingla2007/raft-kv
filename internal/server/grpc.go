@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -64,8 +65,8 @@ func (k *KVService) Do(ctx context.Context, req *pb.KVRequest) (*pb.KVResponse, 
 }
 
 // Status implements pb.KVServer.
-func (k *KVService) Status(ctx context.Context, _ *pb.StatusRequest) (*pb.StatusResponse, error) {
-	st, err := k.s.Status(ctx)
+func (k *KVService) Status(ctx context.Context, req *pb.StatusRequest) (*pb.StatusResponse, error) {
+	st, err := k.s.status(ctx, req.GetResetMetrics())
 	if errors.Is(err, ErrStopped) {
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
@@ -75,5 +76,21 @@ func (k *KVService) Status(ctx context.Context, _ *pb.StatusRequest) (*pb.Status
 	return &pb.StatusResponse{
 		Id: uint64(st.ID), Role: st.Role.String(), Term: st.Term, Leader: uint64(st.Lead),
 		Commit: st.Commit, Applied: st.AppliedIndex, LastIndex: st.LastIndex, LastTerm: st.LastTerm,
+		Metrics: metricsProto(st.Metrics),
 	}, nil
+}
+
+// metricsProto converts a node's metrics for the Status RPC.
+func metricsProto(m Metrics) *pb.NodeMetrics {
+	us := func(d time.Duration) uint64 { return uint64(d.Microseconds()) }
+	out := &pb.NodeMetrics{
+		WindowUs: us(m.Window), Fsyncs: uint64(m.Fsyncs),
+		FsyncP50Us: us(m.FsyncP50), FsyncP99Us: us(m.FsyncP99), FsyncMaxUs: us(m.FsyncMax),
+		MaxReadyUs: us(m.MaxReady), MaxHeartbeatGapUs: us(m.MaxHeartbeatGap), LongHeartbeatGaps: uint64(m.LongHeartbeatGaps),
+		Campaigns: uint64(m.Campaigns), CampaignTerms: m.CampaignTerms,
+	}
+	for _, d := range m.Drops {
+		out.Drops = append(out.Drops, &pb.PeerDrops{Peer: uint64(d.Peer), Type: pb.MessageType(d.Type), QueueFull: d.QueueFull, StreamFailed: d.StreamFailed})
+	}
+	return out
 }

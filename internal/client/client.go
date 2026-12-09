@@ -345,3 +345,13 @@ func (c *Client) Status(ctx context.Context, server clientsm.ServerID) (*pb.Stat
 	}
 	return kvc.Status(ctx, &pb.StatusRequest{})
 }
+
+// StatusAndReset is Status, and asks the server to start a new metrics
+// window after answering (benchmarks reset at their window's start).
+func (c *Client) StatusAndReset(ctx context.Context, server clientsm.ServerID) (*pb.StatusResponse, error) {
+	kvc, ok := c.kvs[server]
+	if !ok {
+		return nil, fmt.Errorf("client: unknown server %d", server)
+	}
+	return kvc.Status(ctx, &pb.StatusRequest{ResetMetrics: true})
+}

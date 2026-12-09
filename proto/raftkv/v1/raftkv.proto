@@ -137,7 +137,11 @@ message KVResponse {
 }
 
 // StatusRequest asks for a node's state.
-message StatusRequest {}
+message StatusRequest {
+  // reset_metrics starts a new metrics window once the answer is taken
+  // (a benchmark resets at the start of its measurement window).
+  bool reset_metrics = 1;
+}
 
 // StatusResponse is a node's Raft state.
 message StatusResponse {
@@ -149,4 +153,45 @@ message StatusResponse {
   uint64 applied = 6;
   uint64 last_index = 7;
   uint64 last_term = 8;
+  // metrics cover the window since the node started or since the last
+  // StatusRequest with reset_metrics.
+  NodeMetrics metrics = 9;
+}
+
+// NodeMetrics are a node's liveness and disk measurements over a window
+// (docs/PLAN.md §8, task 7.0c). Times in microseconds.
+message NodeMetrics {
+  uint64 window_us = 1;
+  // fsyncs counts the Readies the node persisted (one write and one
+  // fsync each); the latencies are those of Storage.Save.
+  uint64 fsyncs = 2;
+  uint64 fsync_p50_us = 3;
+  uint64 fsync_p99_us = 4;
+  uint64 fsync_max_us = 5;
+  // max_ready_us is the longest time the driver spent on one Ready
+  // (persist, send, apply): nothing else runs meanwhile, heartbeats
+  // included.
+  uint64 max_ready_us = 6;
+  // max_heartbeat_gap_us is the largest interval between the arrivals of
+  // two consecutive appends from the same leader in the same term, as
+  // this node's transport received them; long_heartbeat_gaps counts the
+  // gaps at least as long as the minimum election timeout.
+  uint64 max_heartbeat_gap_us = 7;
+  uint64 long_heartbeat_gaps = 8;
+  // campaigns counts the elections this node started (its election timer
+  // expired), with their terms.
+  uint64 campaigns = 9;
+  repeated uint64 campaign_terms = 10;
+  // drops are the messages the transport dropped, per peer and type.
+  repeated PeerDrops drops = 11;
+}
+
+// PeerDrops counts dropped messages of one type to one peer.
+message PeerDrops {
+  uint64 peer = 1;
+  MessageType type = 2;
+  // queue_full: the peer's send queue was full; stream_failed: the stream
+  // failed with the message in flight or queued.
+  uint64 queue_full = 3;
+  uint64 stream_failed = 4;
 }

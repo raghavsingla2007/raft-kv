@@ -806,7 +806,10 @@ func (x *KVResponse) GetFound() bool {
 
 // StatusRequest asks for a node's state.
 type StatusRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// reset_metrics starts a new metrics window once the answer is taken
+	// (a benchmark resets at the start of its measurement window).
+	ResetMetrics  bool `protobuf:"varint,1,opt,name=reset_metrics,json=resetMetrics,proto3" json:"reset_metrics,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -841,17 +844,27 @@ func (*StatusRequest) Descriptor() ([]byte, []int) {
 	return file_raftkv_v1_raftkv_proto_rawDescGZIP(), []int{7}
 }
 
+func (x *StatusRequest) GetResetMetrics() bool {
+	if x != nil {
+		return x.ResetMetrics
+	}
+	return false
+}
+
 // StatusResponse is a node's Raft state.
 type StatusResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            uint64                 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
-	Role          string                 `protobuf:"bytes,2,opt,name=role,proto3" json:"role,omitempty"`
-	Term          uint64                 `protobuf:"varint,3,opt,name=term,proto3" json:"term,omitempty"`
-	Leader        uint64                 `protobuf:"varint,4,opt,name=leader,proto3" json:"leader,omitempty"`
-	Commit        uint64                 `protobuf:"varint,5,opt,name=commit,proto3" json:"commit,omitempty"`
-	Applied       uint64                 `protobuf:"varint,6,opt,name=applied,proto3" json:"applied,omitempty"`
-	LastIndex     uint64                 `protobuf:"varint,7,opt,name=last_index,json=lastIndex,proto3" json:"last_index,omitempty"`
-	LastTerm      uint64                 `protobuf:"varint,8,opt,name=last_term,json=lastTerm,proto3" json:"last_term,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Id        uint64                 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
+	Role      string                 `protobuf:"bytes,2,opt,name=role,proto3" json:"role,omitempty"`
+	Term      uint64                 `protobuf:"varint,3,opt,name=term,proto3" json:"term,omitempty"`
+	Leader    uint64                 `protobuf:"varint,4,opt,name=leader,proto3" json:"leader,omitempty"`
+	Commit    uint64                 `protobuf:"varint,5,opt,name=commit,proto3" json:"commit,omitempty"`
+	Applied   uint64                 `protobuf:"varint,6,opt,name=applied,proto3" json:"applied,omitempty"`
+	LastIndex uint64                 `protobuf:"varint,7,opt,name=last_index,json=lastIndex,proto3" json:"last_index,omitempty"`
+	LastTerm  uint64                 `protobuf:"varint,8,opt,name=last_term,json=lastTerm,proto3" json:"last_term,omitempty"`
+	// metrics cover the window since the node started or since the last
+	// StatusRequest with reset_metrics.
+	Metrics       *NodeMetrics `protobuf:"bytes,9,opt,name=metrics,proto3" json:"metrics,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -942,6 +955,222 @@ func (x *StatusResponse) GetLastTerm() uint64 {
 	return 0
 }
 
+func (x *StatusResponse) GetMetrics() *NodeMetrics {
+	if x != nil {
+		return x.Metrics
+	}
+	return nil
+}
+
+// NodeMetrics are a node's liveness and disk measurements over a window
+// (docs/PLAN.md §8, task 7.0c). Times in microseconds.
+type NodeMetrics struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	WindowUs uint64                 `protobuf:"varint,1,opt,name=window_us,json=windowUs,proto3" json:"window_us,omitempty"`
+	// fsyncs counts the Readies the node persisted (one write and one
+	// fsync each); the latencies are those of Storage.Save.
+	Fsyncs     uint64 `protobuf:"varint,2,opt,name=fsyncs,proto3" json:"fsyncs,omitempty"`
+	FsyncP50Us uint64 `protobuf:"varint,3,opt,name=fsync_p50_us,json=fsyncP50Us,proto3" json:"fsync_p50_us,omitempty"`
+	FsyncP99Us uint64 `protobuf:"varint,4,opt,name=fsync_p99_us,json=fsyncP99Us,proto3" json:"fsync_p99_us,omitempty"`
+	FsyncMaxUs uint64 `protobuf:"varint,5,opt,name=fsync_max_us,json=fsyncMaxUs,proto3" json:"fsync_max_us,omitempty"`
+	// max_ready_us is the longest time the driver spent on one Ready
+	// (persist, send, apply): nothing else runs meanwhile, heartbeats
+	// included.
+	MaxReadyUs uint64 `protobuf:"varint,6,opt,name=max_ready_us,json=maxReadyUs,proto3" json:"max_ready_us,omitempty"`
+	// max_heartbeat_gap_us is the largest interval between the arrivals of
+	// two consecutive appends from the same leader in the same term, as
+	// this node's transport received them; long_heartbeat_gaps counts the
+	// gaps at least as long as the minimum election timeout.
+	MaxHeartbeatGapUs uint64 `protobuf:"varint,7,opt,name=max_heartbeat_gap_us,json=maxHeartbeatGapUs,proto3" json:"max_heartbeat_gap_us,omitempty"`
+	LongHeartbeatGaps uint64 `protobuf:"varint,8,opt,name=long_heartbeat_gaps,json=longHeartbeatGaps,proto3" json:"long_heartbeat_gaps,omitempty"`
+	// campaigns counts the elections this node started (its election timer
+	// expired), with their terms.
+	Campaigns     uint64   `protobuf:"varint,9,opt,name=campaigns,proto3" json:"campaigns,omitempty"`
+	CampaignTerms []uint64 `protobuf:"varint,10,rep,packed,name=campaign_terms,json=campaignTerms,proto3" json:"campaign_terms,omitempty"`
+	// drops are the messages the transport dropped, per peer and type.
+	Drops         []*PeerDrops `protobuf:"bytes,11,rep,name=drops,proto3" json:"drops,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NodeMetrics) Reset() {
+	*x = NodeMetrics{}
+	mi := &file_raftkv_v1_raftkv_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeMetrics) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeMetrics) ProtoMessage() {}
+
+func (x *NodeMetrics) ProtoReflect() protoreflect.Message {
+	mi := &file_raftkv_v1_raftkv_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeMetrics.ProtoReflect.Descriptor instead.
+func (*NodeMetrics) Descriptor() ([]byte, []int) {
+	return file_raftkv_v1_raftkv_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *NodeMetrics) GetWindowUs() uint64 {
+	if x != nil {
+		return x.WindowUs
+	}
+	return 0
+}
+
+func (x *NodeMetrics) GetFsyncs() uint64 {
+	if x != nil {
+		return x.Fsyncs
+	}
+	return 0
+}
+
+func (x *NodeMetrics) GetFsyncP50Us() uint64 {
+	if x != nil {
+		return x.FsyncP50Us
+	}
+	return 0
+}
+
+func (x *NodeMetrics) GetFsyncP99Us() uint64 {
+	if x != nil {
+		return x.FsyncP99Us
+	}
+	return 0
+}
+
+func (x *NodeMetrics) GetFsyncMaxUs() uint64 {
+	if x != nil {
+		return x.FsyncMaxUs
+	}
+	return 0
+}
+
+func (x *NodeMetrics) GetMaxReadyUs() uint64 {
+	if x != nil {
+		return x.MaxReadyUs
+	}
+	return 0
+}
+
+func (x *NodeMetrics) GetMaxHeartbeatGapUs() uint64 {
+	if x != nil {
+		return x.MaxHeartbeatGapUs
+	}
+	return 0
+}
+
+func (x *NodeMetrics) GetLongHeartbeatGaps() uint64 {
+	if x != nil {
+		return x.LongHeartbeatGaps
+	}
+	return 0
+}
+
+func (x *NodeMetrics) GetCampaigns() uint64 {
+	if x != nil {
+		return x.Campaigns
+	}
+	return 0
+}
+
+func (x *NodeMetrics) GetCampaignTerms() []uint64 {
+	if x != nil {
+		return x.CampaignTerms
+	}
+	return nil
+}
+
+func (x *NodeMetrics) GetDrops() []*PeerDrops {
+	if x != nil {
+		return x.Drops
+	}
+	return nil
+}
+
+// PeerDrops counts dropped messages of one type to one peer.
+type PeerDrops struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Peer  uint64                 `protobuf:"varint,1,opt,name=peer,proto3" json:"peer,omitempty"`
+	Type  MessageType            `protobuf:"varint,2,opt,name=type,proto3,enum=raftkv.v1.MessageType" json:"type,omitempty"`
+	// queue_full: the peer's send queue was full; stream_failed: the stream
+	// failed with the message in flight or queued.
+	QueueFull     uint64 `protobuf:"varint,3,opt,name=queue_full,json=queueFull,proto3" json:"queue_full,omitempty"`
+	StreamFailed  uint64 `protobuf:"varint,4,opt,name=stream_failed,json=streamFailed,proto3" json:"stream_failed,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PeerDrops) Reset() {
+	*x = PeerDrops{}
+	mi := &file_raftkv_v1_raftkv_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PeerDrops) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PeerDrops) ProtoMessage() {}
+
+func (x *PeerDrops) ProtoReflect() protoreflect.Message {
+	mi := &file_raftkv_v1_raftkv_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PeerDrops.ProtoReflect.Descriptor instead.
+func (*PeerDrops) Descriptor() ([]byte, []int) {
+	return file_raftkv_v1_raftkv_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *PeerDrops) GetPeer() uint64 {
+	if x != nil {
+		return x.Peer
+	}
+	return 0
+}
+
+func (x *PeerDrops) GetType() MessageType {
+	if x != nil {
+		return x.Type
+	}
+	return MessageType_MESSAGE_TYPE_UNSPECIFIED
+}
+
+func (x *PeerDrops) GetQueueFull() uint64 {
+	if x != nil {
+		return x.QueueFull
+	}
+	return 0
+}
+
+func (x *PeerDrops) GetStreamFailed() uint64 {
+	if x != nil {
+		return x.StreamFailed
+	}
+	return 0
+}
+
 var File_raftkv_v1_raftkv_proto protoreflect.FileDescriptor
 
 const file_raftkv_v1_raftkv_proto_rawDesc = "" +
@@ -994,8 +1223,9 @@ const file_raftkv_v1_raftkv_proto_rawDesc = "" +
 	"\vleader_hint\x18\x02 \x01(\x04R\n" +
 	"leaderHint\x12\x14\n" +
 	"\x05value\x18\x03 \x01(\fR\x05value\x12\x14\n" +
-	"\x05found\x18\x04 \x01(\bR\x05found\"\x0f\n" +
-	"\rStatusRequest\"\xce\x01\n" +
+	"\x05found\x18\x04 \x01(\bR\x05found\"4\n" +
+	"\rStatusRequest\x12#\n" +
+	"\rreset_metrics\x18\x01 \x01(\bR\fresetMetrics\"\x80\x02\n" +
 	"\x0eStatusResponse\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x12\n" +
 	"\x04role\x18\x02 \x01(\tR\x04role\x12\x12\n" +
@@ -1005,7 +1235,31 @@ const file_raftkv_v1_raftkv_proto_rawDesc = "" +
 	"\aapplied\x18\x06 \x01(\x04R\aapplied\x12\x1d\n" +
 	"\n" +
 	"last_index\x18\a \x01(\x04R\tlastIndex\x12\x1b\n" +
-	"\tlast_term\x18\b \x01(\x04R\blastTerm*\xc2\x01\n" +
+	"\tlast_term\x18\b \x01(\x04R\blastTerm\x120\n" +
+	"\ametrics\x18\t \x01(\v2\x16.raftkv.v1.NodeMetricsR\ametrics\"\x9c\x03\n" +
+	"\vNodeMetrics\x12\x1b\n" +
+	"\twindow_us\x18\x01 \x01(\x04R\bwindowUs\x12\x16\n" +
+	"\x06fsyncs\x18\x02 \x01(\x04R\x06fsyncs\x12 \n" +
+	"\ffsync_p50_us\x18\x03 \x01(\x04R\n" +
+	"fsyncP50Us\x12 \n" +
+	"\ffsync_p99_us\x18\x04 \x01(\x04R\n" +
+	"fsyncP99Us\x12 \n" +
+	"\ffsync_max_us\x18\x05 \x01(\x04R\n" +
+	"fsyncMaxUs\x12 \n" +
+	"\fmax_ready_us\x18\x06 \x01(\x04R\n" +
+	"maxReadyUs\x12/\n" +
+	"\x14max_heartbeat_gap_us\x18\a \x01(\x04R\x11maxHeartbeatGapUs\x12.\n" +
+	"\x13long_heartbeat_gaps\x18\b \x01(\x04R\x11longHeartbeatGaps\x12\x1c\n" +
+	"\tcampaigns\x18\t \x01(\x04R\tcampaigns\x12%\n" +
+	"\x0ecampaign_terms\x18\n" +
+	" \x03(\x04R\rcampaignTerms\x12*\n" +
+	"\x05drops\x18\v \x03(\v2\x14.raftkv.v1.PeerDropsR\x05drops\"\x8f\x01\n" +
+	"\tPeerDrops\x12\x12\n" +
+	"\x04peer\x18\x01 \x01(\x04R\x04peer\x12*\n" +
+	"\x04type\x18\x02 \x01(\x0e2\x16.raftkv.v1.MessageTypeR\x04type\x12\x1d\n" +
+	"\n" +
+	"queue_full\x18\x03 \x01(\x04R\tqueueFull\x12#\n" +
+	"\rstream_failed\x18\x04 \x01(\x04R\fstreamFailed*\xc2\x01\n" +
 	"\vMessageType\x12\x1c\n" +
 	"\x18MESSAGE_TYPE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11MESSAGE_TYPE_VOTE\x10\x01\x12\x1a\n" +
@@ -1049,7 +1303,7 @@ func file_raftkv_v1_raftkv_proto_rawDescGZIP() []byte {
 }
 
 var file_raftkv_v1_raftkv_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_raftkv_v1_raftkv_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_raftkv_v1_raftkv_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_raftkv_v1_raftkv_proto_goTypes = []any{
 	(MessageType)(0),       // 0: raftkv.v1.MessageType
 	(EntryType)(0),         // 1: raftkv.v1.EntryType
@@ -1064,6 +1318,8 @@ var file_raftkv_v1_raftkv_proto_goTypes = []any{
 	(*KVResponse)(nil),     // 10: raftkv.v1.KVResponse
 	(*StatusRequest)(nil),  // 11: raftkv.v1.StatusRequest
 	(*StatusResponse)(nil), // 12: raftkv.v1.StatusResponse
+	(*NodeMetrics)(nil),    // 13: raftkv.v1.NodeMetrics
+	(*PeerDrops)(nil),      // 14: raftkv.v1.PeerDrops
 }
 var file_raftkv_v1_raftkv_proto_depIdxs = []int32{
 	8,  // 0: raftkv.v1.MessageBatch.messages:type_name -> raftkv.v1.Message
@@ -1073,17 +1329,20 @@ var file_raftkv_v1_raftkv_proto_depIdxs = []int32{
 	7,  // 4: raftkv.v1.Message.snapshot:type_name -> raftkv.v1.Snapshot
 	2,  // 5: raftkv.v1.KVRequest.op:type_name -> raftkv.v1.Op
 	3,  // 6: raftkv.v1.KVResponse.status:type_name -> raftkv.v1.KVStatus
-	4,  // 7: raftkv.v1.Raft.Stream:input_type -> raftkv.v1.MessageBatch
-	9,  // 8: raftkv.v1.KV.Do:input_type -> raftkv.v1.KVRequest
-	11, // 9: raftkv.v1.KV.Status:input_type -> raftkv.v1.StatusRequest
-	5,  // 10: raftkv.v1.Raft.Stream:output_type -> raftkv.v1.StreamAck
-	10, // 11: raftkv.v1.KV.Do:output_type -> raftkv.v1.KVResponse
-	12, // 12: raftkv.v1.KV.Status:output_type -> raftkv.v1.StatusResponse
-	10, // [10:13] is the sub-list for method output_type
-	7,  // [7:10] is the sub-list for method input_type
-	7,  // [7:7] is the sub-list for extension type_name
-	7,  // [7:7] is the sub-list for extension extendee
-	0,  // [0:7] is the sub-list for field type_name
+	13, // 7: raftkv.v1.StatusResponse.metrics:type_name -> raftkv.v1.NodeMetrics
+	14, // 8: raftkv.v1.NodeMetrics.drops:type_name -> raftkv.v1.PeerDrops
+	0,  // 9: raftkv.v1.PeerDrops.type:type_name -> raftkv.v1.MessageType
+	4,  // 10: raftkv.v1.Raft.Stream:input_type -> raftkv.v1.MessageBatch
+	9,  // 11: raftkv.v1.KV.Do:input_type -> raftkv.v1.KVRequest
+	11, // 12: raftkv.v1.KV.Status:input_type -> raftkv.v1.StatusRequest
+	5,  // 13: raftkv.v1.Raft.Stream:output_type -> raftkv.v1.StreamAck
+	10, // 14: raftkv.v1.KV.Do:output_type -> raftkv.v1.KVResponse
+	12, // 15: raftkv.v1.KV.Status:output_type -> raftkv.v1.StatusResponse
+	13, // [13:16] is the sub-list for method output_type
+	10, // [10:13] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_raftkv_v1_raftkv_proto_init() }
@@ -1097,7 +1356,7 @@ func file_raftkv_v1_raftkv_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_raftkv_v1_raftkv_proto_rawDesc), len(file_raftkv_v1_raftkv_proto_rawDesc)),
 			NumEnums:      4,
-			NumMessages:   9,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

@@ -403,25 +403,40 @@ func (b *bencher) preload(ctx context.Context) error {
 	return <-errs
 }
 
-// clusterState returns the highest term any server reports and the leader
-// of that term (0 if none answered as leader).
-func (b *bencher) clusterState(ctx context.Context) (term, leader uint64) {
-	type st struct{ term, leader uint64 }
+// clusterState returns the highest term any server reports, the leader
+// of that term (0 if none answered as leader) and every answering
+// server's metrics, by node ID. With reset, every server starts a new
+// metrics window after answering.
+func (b *bencher) clusterState(ctx context.Context, reset bool) (term, leader uint64, metrics map[string]bench.NodeMetrics) {
+	type st struct {
+		id           clientsm.ServerID
+		term, leader uint64
+		m            *bench.NodeMetrics
+	}
 	ch := make(chan st, len(b.ids))
 	for _, id := range b.ids {
 		go func() {
 			ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 			defer cancel()
-			r, err := b.status.Status(ctx, id)
+			status := b.status.Status
+			if reset {
+				status = b.status.StatusAndReset
+			}
+			r, err := status(ctx, id)
 			if err != nil {
-				ch <- st{}
+				ch <- st{id: id}
 				return
 			}
-			ch <- st{term: r.GetTerm(), leader: r.GetLeader()}
+			m := nodeMetrics(r.GetMetrics())
+			ch <- st{id: id, term: r.GetTerm(), leader: r.GetLeader(), m: &m}
 		}()
 	}
+	metrics = map[string]bench.NodeMetrics{}
 	for range b.ids {
 		s := <-ch
+		if s.m != nil {
+			metrics[strconv.Itoa(int(s.id))] = *s.m
+		}
 		if s.term > term {
 			term, leader = s.term, 0
 		}
@@ -429,7 +444,7 @@ func (b *bencher) clusterState(ctx context.Context) (term, leader uint64) {
 			leader = s.leader
 		}
 	}
-	return term, leader
+	return term, leader, metrics
 }
 
 // workerStats is one client's measurement of a window.
@@ -451,7 +466,7 @@ func (b *bencher) rep(ctx context.Context, rep int) bench.RepResult {
 	go func() {
 		defer close(stateDone)
 		time.Sleep(time.Until(winStart))
-		termStart, leaderStart = b.clusterState(ctx)
+		termStart, leaderStart, _ = b.clusterState(ctx, true)
 	}()
 
 	stats := make([]workerStats, len(b.clients))
@@ -493,11 +508,11 @@ func (b *bencher) rep(ctx context.Context, rep int) bench.RepResult {
 	}
 	wg.Wait()
 	<-stateDone
-	termEnd, leaderEnd := b.clusterState(ctx)
+	termEnd, leaderEnd, metrics := b.clusterState(ctx, false)
 
 	var all, get, put bench.Recorder
 	r := bench.RepResult{Rep: rep, WindowS: b.o.duration.Seconds(), TermStart: termStart, TermEnd: termEnd,
-		LeaderStart: leaderStart, LeaderEnd: leaderEnd}
+		LeaderStart: leaderStart, LeaderEnd: leaderEnd, ServerMetrics: metrics}
 	for i := range stats {
 		all.Merge(&stats[i].all)
 		get.Merge(&stats[i].get)
@@ -532,6 +547,10 @@ func printResult(w io.Writer, r *bench.BenchResult) {
 	l := r.Results.LatencyUs
 	fmt.Fprintf(w, "  latency (us): p50 %.0f, p90 %.0f, p99 %.0f, p99.9 %.0f, max %.0f (%d samples)\n", l.P50, l.P90, l.P99, l.P999, l.Max, l.Count)
 	fmt.Fprintf(w, "  errors %d, retries %d, elections per rep %v\n", r.Results.Errors, r.Results.Retries, r.Results.ElectionsDuringRun)
+	for _, rep := range r.Results.Reps {
+		fmt.Fprintf(w, "  rep %d server metrics (window):\n", rep.Rep)
+		printMetrics(w, "    ", rep.ServerMetrics)
+	}
 	if r.Noisy {
 		fmt.Fprintf(w, "  NOISY: %s\n", strings.Join(r.NoisyReasons, "; "))
 	}

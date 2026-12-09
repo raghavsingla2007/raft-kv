@@ -82,6 +82,44 @@ type RepResult struct {
 	TermEnd     uint64 `json:"term_end"`
 	LeaderStart uint64 `json:"leader_start"`
 	LeaderEnd   uint64 `json:"leader_end"`
+	// ServerMetrics are every server's metrics over the window, by node
+	// ID (reset at the window's start; task 7.0c): they say what caused
+	// any election in it.
+	ServerMetrics map[string]NodeMetrics `json:"server_metrics,omitempty"`
+}
+
+// NodeMetrics are one server's liveness and disk measurements over a
+// window (the Status RPC's metrics; docs/PLAN.md §8). Times in ms.
+type NodeMetrics struct {
+	WindowS float64 `json:"window_s"`
+	// Fsyncs counts persisted Readies; FsyncMs has the latencies of their
+	// Storage.Save (write + fsync).
+	Fsyncs  int                `json:"fsyncs"`
+	FsyncMs map[string]float64 `json:"fsync_ms"`
+	// MaxReadyMs is the longest time the server spent on one Ready.
+	MaxReadyMs float64 `json:"max_ready_ms"`
+	// MaxHeartbeatGapMs is the largest interval between two appends from
+	// the same leader in the same term arriving at this server;
+	// LongHeartbeatGaps counts the gaps at least as long as the minimum
+	// election timeout.
+	MaxHeartbeatGapMs float64 `json:"max_heartbeat_gap_ms"`
+	LongHeartbeatGaps int     `json:"long_heartbeat_gaps"`
+	// Campaigns counts the elections this server started (its election
+	// timer expired), with their terms.
+	Campaigns     int      `json:"campaigns"`
+	CampaignTerms []uint64 `json:"campaign_terms"`
+	// Drops lists the transport's dropped messages per peer and type.
+	Drops []PeerDrops `json:"drops"`
+}
+
+// PeerDrops counts the dropped messages of one type to one peer:
+// QueueFull found the send queue full, StreamFailed were lost with a
+// failed stream.
+type PeerDrops struct {
+	Peer         uint64 `json:"peer"`
+	Type         string `json:"type"`
+	QueueFull    uint64 `json:"queue_full"`
+	StreamFailed uint64 `json:"stream_failed"`
 }
 
 // Results summarizes the repetitions: the median repetition (by

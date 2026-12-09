@@ -126,14 +126,17 @@ type failoverResult struct {
 	// RestartTermsPerTrial is RestartTerms of every trial that observed
 	// it: the terms gained after restarting the killed node (term
 	// inflation; docs/PLAN.md §5.6, task 7.0b).
-	RestartTermsPerTrial []int             `json:"restart_terms_per_trial"`
-	Samples              []trialSample     `json:"samples"`
-	Failed               []trialSample     `json:"failed"`
-	Env                  bench.Environment `json:"environment"`
-	Noisy                bool              `json:"noisy"`
-	NoisyReasons         []string          `json:"noisy_reasons"`
-	Caveats              []string          `json:"caveats"`
-	WallS                float64           `json:"wall_s"`
+	RestartTermsPerTrial []int         `json:"restart_terms_per_trial"`
+	Samples              []trialSample `json:"samples"`
+	Failed               []trialSample `json:"failed"`
+	// ServerMetrics are every server's metrics at the end of the run, by
+	// node ID, since its process last started (task 7.0c).
+	ServerMetrics map[string]bench.NodeMetrics `json:"server_metrics"`
+	Env           bench.Environment            `json:"environment"`
+	Noisy         bool                         `json:"noisy"`
+	NoisyReasons  []string                     `json:"noisy_reasons"`
+	Caveats       []string                     `json:"caveats"`
+	WallS         float64                      `json:"wall_s"`
 }
 
 func cmdFailover(args []string, stdout, stderr io.Writer) int {
@@ -167,6 +170,8 @@ func cmdFailover(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "  elections per trial: %v\n", res.ElectionsPerTrial)
 	fmt.Fprintf(stdout, "  terms gained after restarting the killed node, per trial: %v\n", res.RestartTermsPerTrial)
+	fmt.Fprintln(stdout, "  server metrics (since each process started):")
+	printMetrics(stdout, "    ", res.ServerMetrics)
 	if res.Noisy {
 		fmt.Fprintf(stdout, "  NOISY: %s\n", strings.Join(res.NoisyReasons, "; "))
 	}
@@ -312,6 +317,15 @@ func runFailover(ctx context.Context, o failoverOptions, log io.Writer) (*failov
 		res.RestartTermsPerTrial = []int{}
 	}
 	res.ElectionMs, res.FailoverMs = bench.Distribute(el), bench.Distribute(fo)
+	res.ServerMetrics = map[string]bench.NodeMetrics{}
+	for id := range servers {
+		rctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		r, err := status.Status(rctx, id)
+		cancel()
+		if err == nil {
+			res.ServerMetrics[strconv.Itoa(int(id))] = nodeMetrics(r.GetMetrics())
+		}
+	}
 	res.Env.End = bench.ReadNoise()
 	res.Env.ServerRSSMB = map[string]float64{}
 	for id, pid := range cl.PIDs() {

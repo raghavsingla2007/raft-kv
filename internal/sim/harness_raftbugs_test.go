@@ -25,10 +25,13 @@ const fastHarnessSeeds = 10
 // harnessCatches runs seeds 1..fastHarnessSeeds of the generic chaos
 // profile with the knob until one does not pass. A
 // LINEARIZABILITY_UNKNOWN is never a catch.
-func harnessCatches(t *testing.T, knob string) {
+func harnessCatches(t *testing.T, knob string) { harnessCatchesOn(t, "chaos", knob) }
+
+// harnessCatchesOn is harnessCatches on the named generic profile.
+func harnessCatchesOn(t *testing.T, profile, knob string) {
 	t.Helper()
 	t.Parallel()
-	p := mustChaosProfile(t, "chaos")
+	p := mustChaosProfile(t, profile)
 	for seed := uint64(1); seed <= fastHarnessSeeds; seed++ {
 		r := runChaos(t, RunOptions{Seed: seed, Profile: p, Knob: knob})
 		switch r.Category {
@@ -43,7 +46,7 @@ func harnessCatches(t *testing.T, knob string) {
 		t.Logf("%s: caught at seed %d as %s; the seed passes without the knob", knob, seed, r.Summary())
 		return
 	}
-	t.Fatalf("%s: not caught in %d seeds of the chaos profile", knob, fastHarnessSeeds)
+	t.Fatalf("%s: not caught in %d seeds of the %s profile", knob, fastHarnessSeeds, profile)
 }
 
 func TestHarnessCatches_SkipVotePersist(t *testing.T) { harnessCatches(t, "SkipVotePersist") }
@@ -54,11 +57,17 @@ func TestHarnessCatches_StaleLocalRead(t *testing.T)  { harnessCatches(t, "Stale
 func TestHarnessCatches_NoDedup(t *testing.T)         { harnessCatches(t, "NoDedup") }
 func TestHarnessCatches_FsyncOff(t *testing.T)        { harnessCatches(t, "FsyncOff") }
 
+// TestHarnessCatches_StaleLocalRead_ReadIndex: on the ReadIndex path the
+// knob confirms reads without the heartbeat round (P16).
+func TestHarnessCatches_StaleLocalRead_ReadIndex(t *testing.T) {
+	harnessCatchesOn(t, "chaos-readindex", "StaleLocalRead")
+}
+
 // TestHarnessKnobs_Names: the raftbugs build has exactly the knobs of
 // docs/PLAN.md §7.6, and an unknown knob is rejected.
 func TestHarnessKnobs_Names(t *testing.T) {
 	want := []string{"SkipVotePersist", "SkipTermPersist", "CommitOldTerm", "NaiveUpToDate", "AcceptStaleReplies",
-		"AlwaysTruncate", "StaleLocalRead", "NoDedup", "FsyncOff"}
+		"AlwaysTruncate", "StaleLocalRead", "NoDedup", "FsyncOff", "ReadIndexBeforeNoop"}
 	if got := KnobNames(); !slices.Equal(got, want) {
 		t.Fatalf("KnobNames = %v, want %v", got, want)
 	}

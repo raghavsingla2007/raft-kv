@@ -42,7 +42,7 @@ func chaosSeeds() uint64 {
 
 func TestChaosProfiles_AreValid(t *testing.T) {
 	names := ChaosProfileNames()
-	if !slices.Equal(names, []string{"chaos", "dup-heavy", "smoke"}) {
+	if !slices.Equal(names, []string{"chaos", "chaos-readindex", "dup-heavy", "dup-heavy-readindex", "smoke"}) {
 		t.Fatalf("chaos profiles = %v", names)
 	}
 	for _, name := range names {

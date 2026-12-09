@@ -41,6 +41,7 @@ type options struct {
 	heartbeatTicks int
 	fsync          bool
 	requestTimeout time.Duration
+	readMode       string
 }
 
 func parseFlags(args []string, stderr io.Writer) (options, error) {
@@ -57,6 +58,7 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs.IntVar(&o.heartbeatTicks, "heartbeat-ticks", server.DefaultHeartbeatTicks, "leader heartbeat interval in ticks")
 	fs.BoolVar(&o.fsync, "fsync", true, "fsync the WAL before acknowledging; false is UNSAFE (acknowledged writes can be lost in a power failure), for benchmarks only")
 	fs.DurationVar(&o.requestTimeout, "request-timeout", server.DefaultRequestTimeout, "server-side deadline of a client request")
+	fs.StringVar(&o.readMode, "read-mode", "log", "how Gets are served: log (proposed through the Raft log) or readindex (ReadIndex, no log write); a client can ask for readindex per request")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
@@ -80,6 +82,8 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 		return o, errors.New("need -heartbeat-ticks >= 1 and -election-ticks > -heartbeat-ticks")
 	case o.requestTimeout <= 0:
 		return o, errors.New("-request-timeout must be positive")
+	case o.readMode != "log" && o.readMode != "readindex":
+		return o, fmt.Errorf("-read-mode must be log or readindex, not %q", o.readMode)
 	}
 	return o, nil
 }
@@ -119,14 +123,15 @@ func run(args []string, stderr io.Writer) int {
 		ID: raft.ID(o.id), Peers: o.peers, Listen: o.listen, DataDir: o.dataDir, Fsync: o.fsync,
 		TickInterval:  time.Duration(o.tickMs) * time.Millisecond,
 		ElectionTicks: o.electionTicks, HeartbeatTicks: o.heartbeatTicks,
-		RequestTimeout: o.requestTimeout, Logf: logf,
+		RequestTimeout: o.requestTimeout, ReadIndex: o.readMode == "readindex", Logf: logf,
 	})
 	if err != nil {
 		log.Error("start failed", "err", err)
 		return 1
 	}
 	log.Info("started", "addr", n.Addr(), "peers", len(o.peers), "data_dir", o.dataDir,
-		"tick_ms", o.tickMs, "election_ticks", o.electionTicks, "heartbeat_ticks", o.heartbeatTicks, "fsync", o.fsync)
+		"tick_ms", o.tickMs, "election_ticks", o.electionTicks, "heartbeat_ticks", o.heartbeatTicks, "fsync", o.fsync,
+		"read_mode", o.readMode)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()

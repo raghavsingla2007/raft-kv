@@ -26,6 +26,9 @@ var workloads = map[string]int{
 	"write":    0,
 	"read-log": 100,
 	"mixed":    50,
+	// read-index: Gets served by ReadIndex (docs/PLAN.md §5.3), asked for
+	// per request by the client; the others read through the log.
+	"read-index": 100,
 }
 
 func workloadNames() []string {
@@ -104,6 +107,9 @@ func parseRunFlags(args []string, stderr io.Writer) (runOptions, error) {
 		return o, fmt.Errorf("unexpected arguments %v", fs.Args())
 	}
 	o.cfg.Unsafe = !o.cfg.Fsync
+	if o.workload == "read-index" {
+		o.cfg.ReadMode = "readindex (asked for per Get by the client)"
+	}
 	o.cfg.RequestTimeoutMs = o.reqTimeout.Milliseconds()
 	var err error
 	switch {
@@ -314,7 +320,8 @@ func newBencher(o runOptions) (*bencher, error) {
 	for i := range b.value {
 		b.value[i] = byte('a' + i%26)
 	}
-	cfg := client.Config{Servers: o.servers, AttemptTimeout: o.attemptTimeout, OpTimeout: o.opTimeout}
+	cfg := client.Config{Servers: o.servers, AttemptTimeout: o.attemptTimeout, OpTimeout: o.opTimeout,
+		ReadIndex: o.workload == "read-index"}
 	var err error
 	if b.status, err = client.New(cfg); err != nil {
 		return nil, err

@@ -12,3 +12,5 @@ func (Bugs) commitOldTerm() bool              { return false }
 func (Bugs) naiveUpToDate() bool              { return false }
 func (Bugs) acceptStaleReplies() bool         { return false }
 func (Bugs) alwaysTruncate() bool             { return false }
+func (Bugs) readIndexBeforeNoop() bool        { return false }
+func (Bugs) readIndexSkipQuorum() bool        { return false }

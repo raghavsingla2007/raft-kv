@@ -67,6 +67,10 @@ type simNode struct {
 	// waiters are the client requests this node proposed as leader, waiting
 	// for their entries to be applied (volatile).
 	waiters waiters
+	// reads are the Gets this node serves by ReadIndex (volatile), and
+	// readSeq numbers their requests.
+	reads   []readWaiter
+	readSeq uint64
 	// paused is true while the node's process is paused (like SIGSTOP):
 	// its events (ticks, deliveries, sync completions, client requests)
 	// wait in deferred, in order, until Resume.
@@ -151,6 +155,7 @@ func New(cfg Config) (*Sim, error) {
 	if err != nil {
 		return nil, err
 	}
+	k = k.forReadMode(p.ReadMode)
 	s := &Sim{
 		knobs:   k,
 		seed:    cfg.Seed,
@@ -224,6 +229,7 @@ func (s *Sim) start(i int) error {
 	nd.sm = s.knobs.newKV()
 	nd.applied = 0
 	nd.waiters = waiters{}
+	nd.reads = nil
 	s.schedule(&event{at: s.now + uniform(s.rng, 0, nd.tickMicros-1), kind: evTick, node: i, incarnation: nd.incarnation})
 	return nil
 }
@@ -353,6 +359,7 @@ func (s *Sim) Crash(id raft.ID, mode storage.CrashMode) (storage.CrashReport, er
 	nd.pending = nil
 	nd.out = nil
 	nd.waiters = waiters{} // lost with the node: their clients time out
+	nd.reads = nil
 	nd.incarnation++
 	return rep, nil
 }
@@ -720,6 +727,9 @@ func (s *Sim) syncComplete(e *event) {
 			s.onApply(s.now, nd.id, rd.CommittedEntries)
 		}
 	}
+	if len(rd.ReadStates) > 0 || len(nd.reads) > 0 {
+		s.serveReads(i, rd.ReadStates)
+	}
 	nd.rn.Advance(rd)
 	s.check(e.node)
 	s.pump(e.node)
@@ -737,6 +747,9 @@ func (s *Sim) check(i int) {
 		if st := nd.rn.Status(); st.Role != raft.RoleLeader || st.Term != nd.waiters.term {
 			s.answerAll(i, nd.waiters.failAll())
 		}
+	}
+	if len(nd.reads) > 0 {
+		s.failUnconfirmedReads(i)
 	}
 }
 
@@ -789,6 +802,11 @@ func (s *Sim) record(e *event, node int, m *raft.Message) {
 			b = binary.LittleEndian.AppendUint64(b, v)
 		}
 		b = append(b, boolByte(m.VoteGranted), boolByte(m.Success))
+		// Only ReadIndex runs set Context; leaving a zero out keeps the
+		// trace of a log-read run as it was before ReadIndex existed.
+		if m.Context != 0 {
+			b = binary.LittleEndian.AppendUint64(b, m.Context)
+		}
 	}
 	if e.creq != nil {
 		for _, v := range []uint64{uint64(e.creq.client), e.creq.attempt, e.creq.req.Seq} {

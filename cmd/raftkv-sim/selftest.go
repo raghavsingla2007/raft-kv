@@ -18,16 +18,23 @@ import (
 // knobPitfalls maps each knob to the pitfall of docs/PLAN.md §7.7 it
 // reintroduces.
 var knobPitfalls = map[string]string{
-	"SkipVotePersist":    "P1",
-	"SkipTermPersist":    "P2",
-	"CommitOldTerm":      "P3",
-	"NaiveUpToDate":      "P4",
-	"AcceptStaleReplies": "P7",
-	"AlwaysTruncate":     "P8",
-	"StaleLocalRead":     "P16",
-	"NoDedup":            "P21",
-	"FsyncOff":           "P20",
+	"SkipVotePersist":     "P1",
+	"SkipTermPersist":     "P2",
+	"CommitOldTerm":       "P3",
+	"NaiveUpToDate":       "P4",
+	"AcceptStaleReplies":  "P7",
+	"AlwaysTruncate":      "P8",
+	"StaleLocalRead":      "P16",
+	"NoDedup":             "P21",
+	"FsyncOff":            "P20",
+	"ReadIndexBeforeNoop": "P17",
 }
+
+// chaosFamily are the profiles that count as "the generic chaos profile"
+// for the resume metric: chaos with Gets through the log and through
+// ReadIndex (task 6.5). A ReadIndex knob can only be caught with ReadIndex
+// reads.
+var chaosFamily = []string{"chaos", "chaos-readindex"}
 
 // detectionFloor is the detection rate below which a knob counts as weakly
 // detected by a profile (docs/PLAN.md §7.6).
@@ -46,6 +53,10 @@ var belowFloor = map[string]struct{ reason, tailored string }{
 	"AcceptStaleReplies": {
 		reason:   "a stale reply does harm only when it crosses a term change: a vote granted in an earlier term reaching a candidate that campaigns again and a competing election in the same term",
 		tailored: "internal/raft TestHarnessCatches_TailoredStaleVote_AcceptStaleReplies",
+	},
+	"ReadIndexBeforeNoop": {
+		reason:   "a read must reach a new leader in the few milliseconds between its election and the commit of its no-op, while that leader's commit index is still behind a write the old leader acknowledged, on the key being read; only ReadIndex profiles can catch it at all",
+		tailored: "internal/raft TestHarnessCatches_TailoredNewLeader_ReadIndexBeforeNoop",
 	},
 }
 
@@ -90,8 +101,9 @@ type knobResult struct {
 	// EndToEnd has the results of the same seeds with the driver-level
 	// checks off: only the invariants and Porcupine can catch the knob.
 	EndToEnd map[string]*knobProfileResult `json:"end_to_end"`
-	// CaughtByChaos: at least one seed of the generic chaos profile
-	// caught it, and every catching seed passed without the knob.
+	// CaughtByChaos: at least one seed of the generic chaos profile (chaos
+	// or chaos-readindex, chaosFamily) caught it, and every catching seed
+	// of that profile passed without the knob.
 	CaughtByChaos bool `json:"caught_by_chaos"`
 	// CaughtByChaosEndToEnd is CaughtByChaos with the driver-level checks
 	// off.
@@ -231,15 +243,15 @@ func runSelfTest(o options, src bench.Source, lo, hi uint64, stdout, stderr io.W
 			kr.Profiles[p] = pr
 			caught := pr.Caught > 0 && pr.ControlsPass
 			kr.CaughtByAny = kr.CaughtByAny || caught
-			if p == "chaos" {
-				kr.CaughtByChaos = caught
+			if slices.Contains(chaosFamily, p) {
+				kr.CaughtByChaos = kr.CaughtByChaos || caught
 			}
 			kr.BestRate = max(kr.BestRate, pr.Rate)
 
 			pe := evalKnob(results, o.source, k, p, lo, hi, true)
 			kr.EndToEnd[p] = pe
-			if p == "chaos" {
-				kr.CaughtByChaosEndToEnd = pe.Caught > 0 && pe.ControlsPass
+			if slices.Contains(chaosFamily, p) {
+				kr.CaughtByChaosEndToEnd = kr.CaughtByChaosEndToEnd || (pe.Caught > 0 && pe.ControlsPass)
 			}
 			kr.BestRateEndToEnd = max(kr.BestRateEndToEnd, pe.Rate)
 		}

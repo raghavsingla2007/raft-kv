@@ -37,7 +37,7 @@ func ToProto(m raft.Message) (*pb.Message, error) {
 		VoteGranted:  m.VoteGranted,
 		PrevLogIndex: m.PrevLogIndex, PrevLogTerm: m.PrevLogTerm, LeaderCommit: m.LeaderCommit,
 		Success: m.Success, MatchIndex: m.MatchIndex,
-		ConflictIndex: m.ConflictIndex, ConflictTerm: m.ConflictTerm, RejectIndex: m.RejectIndex,
+		ConflictIndex: m.ConflictIndex, ConflictTerm: m.ConflictTerm, RejectIndex: m.RejectIndex, Context: m.Context,
 	}
 	if len(m.Entries) > 0 {
 		out.Entries = make([]*pb.Entry, len(m.Entries))
@@ -77,7 +77,7 @@ func FromProto(m *pb.Message) (raft.Message, error) {
 		VoteGranted:  m.GetVoteGranted(),
 		PrevLogIndex: m.GetPrevLogIndex(), PrevLogTerm: m.GetPrevLogTerm(), LeaderCommit: m.GetLeaderCommit(),
 		Success: m.GetSuccess(), MatchIndex: m.GetMatchIndex(),
-		ConflictIndex: m.GetConflictIndex(), ConflictTerm: m.GetConflictTerm(), RejectIndex: m.GetRejectIndex(),
+		ConflictIndex: m.GetConflictIndex(), ConflictTerm: m.GetConflictTerm(), RejectIndex: m.GetRejectIndex(), Context: m.GetContext(),
 	}
 	if es := m.GetEntries(); len(es) > 0 {
 		out.Entries = make([]raft.Entry, len(es))

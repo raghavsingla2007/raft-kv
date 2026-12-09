@@ -47,6 +47,18 @@ func uniform(r *rand.Rand, lo, hi int64) int64 {
 	return lo + r.Int64N(hi-lo+1)
 }
 
+// ReadMode is how a simulated server answers Gets (docs/PLAN.md §5.3).
+type ReadMode string
+
+const (
+	// ReadLog proposes every Get through the log, like a write (the
+	// default; the empty ReadMode means it too).
+	ReadLog ReadMode = "log"
+	// ReadIndex answers Gets with raft.Node.ReadIndex ([Thesis] §6.4)
+	// without a log write; followers answer NotLeader with their hint.
+	ReadIndex ReadMode = "readindex"
+)
+
 // NetWeather is the network's fault and delay configuration.
 type NetWeather struct {
 	Delay       Latency
@@ -89,6 +101,8 @@ type Profile struct {
 	// may use: each run draws one for the whole cluster. Empty means the
 	// raft default (256) without a draw.
 	BatchSizes []int
+	// ReadMode is how servers answer Gets ("" is ReadLog).
+	ReadMode ReadMode `json:",omitempty"`
 }
 
 // Validate checks the profile for consistency.
@@ -113,6 +127,9 @@ func (p Profile) Validate() error {
 	}
 	if err := p.Disk.validate("disk"); err != nil {
 		return fmt.Errorf("profile %s: %w", p.Name, err)
+	}
+	if p.ReadMode != "" && p.ReadMode != ReadLog && p.ReadMode != ReadIndex {
+		return fmt.Errorf("sim: profile %s: unknown ReadMode %q", p.Name, p.ReadMode)
 	}
 	for _, b := range p.BatchSizes {
 		if b < 1 {

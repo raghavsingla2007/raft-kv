@@ -33,7 +33,7 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Getenv("RAFTKV_SERVERS"), os.Stdout, os.Stderr))
 }
 
-const usage = `usage: raftkv [-servers ID=host:port,...] [-timeout D] COMMAND
+const usage = `usage: raftkv [-servers ID=host:port,...] [-timeout D] [-read-mode log|readindex] COMMAND
 commands:
   put KEY VALUE   set KEY to VALUE
   get KEY         print KEY's value, or (not found)
@@ -47,6 +47,7 @@ func run(args []string, envServers string, stdout, stderr io.Writer) int {
 	fs.Usage = func() { fmt.Fprint(stderr, usage); fs.PrintDefaults() }
 	servers := fs.String("servers", envServers, "every server: `ID=host:port,...` (default $RAFTKV_SERVERS)")
 	timeout := fs.Duration("timeout", 10*time.Second, "overall deadline of an operation; when it expires the outcome is unknown")
+	readMode := fs.String("read-mode", "log", "how get reads: log (through the Raft log) or readindex (ReadIndex, no log write)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -59,7 +60,11 @@ func run(args []string, envServers string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "raftkv:", err)
 		return 2
 	}
-	c, err := client.New(client.Config{Servers: peers, OpTimeout: *timeout})
+	if *readMode != "log" && *readMode != "readindex" {
+		fmt.Fprintf(stderr, "raftkv: -read-mode must be log or readindex, not %q\n", *readMode)
+		return 2
+	}
+	c, err := client.New(client.Config{Servers: peers, OpTimeout: *timeout, ReadIndex: *readMode == "readindex"})
 	if err != nil {
 		fmt.Fprintln(stderr, "raftkv:", err)
 		return 1

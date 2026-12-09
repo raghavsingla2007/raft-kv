@@ -25,7 +25,8 @@ func parseKnob(name string) (knobs, error) {
 	return knobs{}, nil
 }
 
-func (knobs) raftBugs() raft.Bugs     { return raft.Bugs{} }
-func (knobs) serveLocalGets() bool    { return false }
-func (knobs) releaseAtSave() bool     { return false }
-func (knobs) newKV() *kv.StateMachine { return kv.New() }
+func (k knobs) forReadMode(ReadMode) knobs { return k }
+func (knobs) raftBugs() raft.Bugs          { return raft.Bugs{} }
+func (knobs) serveLocalGets() bool         { return false }
+func (knobs) releaseAtSave() bool          { return false }
+func (knobs) newKV() *kv.StateMachine      { return kv.New() }

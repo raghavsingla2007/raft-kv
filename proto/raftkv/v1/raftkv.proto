@@ -85,6 +85,9 @@ message Message {
   uint64 conflict_term = 15;
   uint64 reject_index = 16;
   Snapshot snapshot = 17;
+  // context links a MsgApp to the ReadIndex requests it confirms; a
+  // MsgAppResp echoes it (raft.Message.Context).
+  uint64 context = 18;
 }
 
 // Op is a client operation kind.
@@ -104,6 +107,10 @@ message KVRequest {
   Op op = 3;
   string key = 4;
   bytes value = 5;
+  // read_index asks for a Get to be served by ReadIndex instead of
+  // through the log (docs/PLAN.md §5.3); ignored for other operations. A
+  // server started with -read-mode readindex serves every Get that way.
+  bool read_index = 6;
 }
 
 // KVStatus is the outcome of one attempt.

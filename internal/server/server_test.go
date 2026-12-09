@@ -536,3 +536,73 @@ func TestWaiters_StaleResultsBecomeRetries(t *testing.T) {
 		t.Fatal("value lost")
 	}
 }
+
+// TestServer_ReadIndexServesWithoutLogWrites: a ReadIndex read at the
+// leader returns the latest value without appending to the log; a
+// follower answers NotLeader with the hint and does not forward.
+func TestServer_ReadIndexServesWithoutLogWrites(t *testing.T) {
+	tn := newTestNet(t, 3)
+	for _, id := range tn.ids {
+		tn.start(id, Config{})
+	}
+	tn.doAtLeader(cmd(kv.OpPut, "a", "1"), tn.ids...)
+	lead := tn.leader(tn.ids...)
+	srv := tn.nodes[lead].srv
+	before, _ := srv.Status(context.Background())
+	for range 20 {
+		var r Response
+		eventually(t, 5*time.Second, "a ReadIndex read at the leader", func() bool {
+			var err error
+			r, err = srv.Read(context.Background(), "a")
+			return err == nil && r.Status == StatusOK
+		})
+		if !r.Found || string(r.Value) != "1" {
+			t.Fatalf("Read a = %+v, want 1", r)
+		}
+	}
+	if after, _ := srv.Status(context.Background()); after.LastIndex != before.LastIndex {
+		t.Fatalf("last index %d -> %d: reads wrote to the log", before.LastIndex, after.LastIndex)
+	}
+	for _, id := range tn.ids {
+		if id == lead {
+			continue
+		}
+		if r, err := tn.nodes[id].srv.Read(context.Background(), "a"); err != nil || r.Status != StatusNotLeader || r.LeaderHint != uint64(lead) {
+			t.Fatalf("follower %d: %+v %v, want NotLeader with hint %d", id, r, err, lead)
+		}
+	}
+	if _, err := srv.Read(context.Background(), ""); err == nil {
+		t.Fatal("empty key accepted")
+	}
+}
+
+// TestServer_IsolatedLeaderServesNoReadIndexRead (P16): a leader cut off
+// from its peers cannot confirm leadership, so its ReadIndex read never
+// answers OK (it times out, or fails once it steps down), while the new
+// leader serves the newer value.
+func TestServer_IsolatedLeaderServesNoReadIndexRead(t *testing.T) {
+	tn := newTestNet(t, 3)
+	for _, id := range tn.ids {
+		tn.start(id, Config{RequestTimeout: 2 * time.Second})
+	}
+	old := tn.leader(tn.ids...)
+	tn.doAtLeader(cmd(kv.OpPut, "k", "old"), tn.ids...)
+	tn.isolate(old, true)
+	var others []raft.ID
+	for _, id := range tn.ids {
+		if id != old {
+			others = append(others, id)
+		}
+	}
+	tn.leader(others...)
+	tn.doAtLeader(cmd(kv.OpPut, "k", "new"), others...)
+	if r, err := tn.nodes[old].srv.Read(context.Background(), "k"); err != nil || r.Status == StatusOK {
+		t.Fatalf("isolated old leader answered %+v %v; want no OK", r, err)
+	}
+	lead := tn.leader(others...)
+	eventually(t, 5*time.Second, "the new leader reads the new value", func() bool {
+		r, err := tn.nodes[lead].srv.Read(context.Background(), "k")
+		return err == nil && r.Status == StatusOK && string(r.Value) == "new"
+	})
+	tn.isolate(old, false)
+}

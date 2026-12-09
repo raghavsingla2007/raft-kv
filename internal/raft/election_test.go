@@ -20,6 +20,8 @@ type network struct {
 	filter func(Message) (m Message, ok bool)
 	// applied records each node's CommittedEntries, in order.
 	applied map[ID][]Entry
+	// onReady, if non-nil, sees every Ready a node hands out.
+	onReady func(ID, Ready)
 	// durable models each node's stable storage; every Ready is persisted
 	// into it before its messages are checked and delivered.
 	durable map[ID]*durableState
@@ -107,6 +109,9 @@ func (nw *network) settle() {
 				}
 				inflight = append(inflight, rd.Messages...)
 				nw.applied[id] = append(nw.applied[id], rd.CommittedEntries...)
+				if nw.onReady != nil {
+					nw.onReady(id, rd)
+				}
 				n.Advance(rd)
 			}
 		}

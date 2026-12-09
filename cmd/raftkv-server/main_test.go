@@ -32,7 +32,7 @@ func TestParseFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o.id != 2 || len(o.peers) != 3 || o.peers[raft.ID(2)] != "b:2" || !o.fsync || o.electionTicks != 15 || o.heartbeatTicks != 1 || o.tickMs != 10 {
+	if o.id != 2 || len(o.peers) != 3 || o.peers[raft.ID(2)] != "b:2" || !o.fsync || o.electionTicks != 15 || o.heartbeatTicks != 1 || o.tickMs != 10 || o.readMode != "log" {
 		t.Fatalf("parsed %+v", o)
 	}
 	bad := [][]string{
@@ -45,6 +45,7 @@ func TestParseFlags(t *testing.T) {
 		{"-id", "1", "-peers", "1=a:1", "-data-dir", "/x", "-election-ticks", "1"},
 		{"-id", "1", "-peers", "1=a:1", "-data-dir", "/x", "-tick-ms", "0"},
 		{"-id", "1", "-peers", "1=a:1", "-data-dir", "/x", "extra"},
+		{"-id", "1", "-peers", "1=a:1", "-data-dir", "/x", "-read-mode", "lease"},
 	}
 	for _, args := range bad {
 		if _, err := parseFlags(args, &bytes.Buffer{}); err == nil {

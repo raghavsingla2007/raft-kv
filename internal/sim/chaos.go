@@ -98,7 +98,21 @@ func chaosCluster(name string, version int, net NetWeather) Profile {
 // loss, no duplication. The nemesis adds the rest.
 var calmNet = NetWeather{Delay: Latency{MinMicros: 1_000, MaxMicros: 10_000}}
 
-var chaosProfiles = []ChaosProfile{
+var chaosProfiles = append(baseChaosProfiles,
+	// The generic profiles with Gets answered by ReadIndex instead of the
+	// log (task 6.5): everything else is the same.
+	withReadIndex(baseChaosProfiles[1]), withReadIndex(baseChaosProfiles[2]))
+
+// withReadIndex returns p as profile "<name>-readindex": the same run with
+// servers answering Gets by ReadIndex.
+func withReadIndex(p ChaosProfile) ChaosProfile {
+	p.Name += "-readindex"
+	p.Cluster.Name = p.Name
+	p.Cluster.ReadMode = ReadIndex
+	return p
+}
+
+var baseChaosProfiles = []ChaosProfile{
 	{
 		// smoke: the chaos profile shortened to 10 s of chaos, with the
 		// keyspace scaled down with it and the CI Porcupine budget; it

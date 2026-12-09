@@ -145,6 +145,7 @@ func (n *Node) sendAppendWith(i int, ents []Entry) {
 		PrevLogTerm:  prevTerm,
 		Entries:      ents,
 		LeaderCommit: n.commit,
+		Context:      n.newestReadCtx(),
 	})
 }
 
@@ -202,13 +203,13 @@ func (n *Node) handleApp(m Message) {
 	if m.PrevLogIndex > n.log.lastIndex() {
 		// Our log is too short: resume right after our last entry.
 		n.send(Message{Type: MsgAppResp, To: m.From, Success: false, RejectIndex: m.PrevLogIndex,
-			ConflictIndex: n.log.lastIndex() + 1})
+			ConflictIndex: n.log.lastIndex() + 1, Context: m.Context})
 		return
 	}
 	if t, _ := n.log.term(m.PrevLogIndex); t != m.PrevLogTerm {
 		// Report the conflicting term and the first index we hold of it.
 		n.send(Message{Type: MsgAppResp, To: m.From, Success: false, RejectIndex: m.PrevLogIndex,
-			ConflictTerm: t, ConflictIndex: n.log.firstIndexOfTerm(t, m.PrevLogIndex)})
+			ConflictTerm: t, ConflictIndex: n.log.firstIndexOfTerm(t, m.PrevLogIndex), Context: m.Context})
 		return
 	}
 
@@ -242,7 +243,8 @@ func (n *Node) handleApp(m Message) {
 
 	// MatchIndex echoes the request, never our log length: entries past it
 	// may not match the leader's (pitfall P7).
-	n.send(Message{Type: MsgAppResp, To: m.From, Success: true, MatchIndex: lastNew})
+	// Context echoes the request's ReadIndex context (§6.4 of the thesis).
+	n.send(Message{Type: MsgAppResp, To: m.From, Success: true, MatchIndex: lastNew, Context: m.Context})
 }
 
 // truncateAndAppend replaces the log from ents[0].Index on with ents. A
@@ -260,6 +262,12 @@ func (n *Node) truncateAndAppend(ents []Entry) {
 func (n *Node) handleAppResp(m Message) error {
 	if n.role != RoleLeader {
 		return nil
+	}
+	// Any reply of the current term, success or reject, shows that the
+	// follower still accepts this leader: it confirms the pending reads up
+	// to its context (ReadIndex, [Thesis] §6.4).
+	if m.Context != 0 {
+		n.readAck(m.From, m.Context)
 	}
 	i, _ := n.peerIndex(m.From)
 	pr := &n.prs[i]

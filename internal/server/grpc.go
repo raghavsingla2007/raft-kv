@@ -37,7 +37,15 @@ func (k *KVService) Do(ctx context.Context, req *pb.KVRequest) (*pb.KVResponse, 
 	default:
 		return nil, status.Errorf(codes.InvalidArgument, "unknown op %v", req.GetOp())
 	}
-	r, err := k.s.Do(ctx, kv.Command{ClientID: req.GetClientId(), Seq: req.GetSeq(), Op: op, Key: req.GetKey(), Value: req.GetValue()})
+	var r Response
+	var err error
+	if op == kv.OpGet && (req.GetReadIndex() || k.s.cfg.ReadIndex) {
+		// ReadIndex: no log entry, so the session table is not involved;
+		// a retried read is simply read again.
+		r, err = k.s.Read(ctx, req.GetKey())
+	} else {
+		r, err = k.s.Do(ctx, kv.Command{ClientID: req.GetClientId(), Seq: req.GetSeq(), Op: op, Key: req.GetKey(), Value: req.GetValue()})
+	}
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}

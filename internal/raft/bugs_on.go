@@ -25,6 +25,14 @@ type Bugs struct {
 	// AlwaysTruncate makes a follower drop its log after PrevLogIndex on
 	// every MsgApp that carries entries, even where they match (P8).
 	AlwaysTruncate bool
+	// ReadIndexBeforeNoop lets ReadIndex proceed before the leader has
+	// committed an entry of its term, so its readIndex may be behind
+	// entries an earlier leader committed (P17).
+	ReadIndexBeforeNoop bool
+	// ReadIndexSkipQuorum confirms a ReadIndex request at once, without
+	// the heartbeat round: a deposed leader serves reads from its stale
+	// state (P16 on the ReadIndex path).
+	ReadIndexSkipQuorum bool
 }
 
 func (b Bugs) persisted(hs HardState) HardState {
@@ -37,7 +45,9 @@ func (b Bugs) persisted(hs HardState) HardState {
 	return hs
 }
 
-func (b Bugs) commitOldTerm() bool      { return b.CommitOldTerm }
-func (b Bugs) naiveUpToDate() bool      { return b.NaiveUpToDate }
-func (b Bugs) acceptStaleReplies() bool { return b.AcceptStaleReplies }
-func (b Bugs) alwaysTruncate() bool     { return b.AlwaysTruncate }
+func (b Bugs) commitOldTerm() bool       { return b.CommitOldTerm }
+func (b Bugs) naiveUpToDate() bool       { return b.NaiveUpToDate }
+func (b Bugs) acceptStaleReplies() bool  { return b.AcceptStaleReplies }
+func (b Bugs) alwaysTruncate() bool      { return b.AlwaysTruncate }
+func (b Bugs) readIndexBeforeNoop() bool { return b.ReadIndexBeforeNoop }
+func (b Bugs) readIndexSkipQuorum() bool { return b.ReadIndexSkipQuorum }

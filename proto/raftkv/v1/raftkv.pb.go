@@ -482,6 +482,9 @@ type Message struct {
 	ConflictTerm  uint64                 `protobuf:"varint,15,opt,name=conflict_term,json=conflictTerm,proto3" json:"conflict_term,omitempty"`
 	RejectIndex   uint64                 `protobuf:"varint,16,opt,name=reject_index,json=rejectIndex,proto3" json:"reject_index,omitempty"`
 	Snapshot      *Snapshot              `protobuf:"bytes,17,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
+	// context links a MsgApp to the ReadIndex requests it confirms; a
+	// MsgAppResp echoes it (raft.Message.Context).
+	Context       uint64 `protobuf:"varint,18,opt,name=context,proto3" json:"context,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -635,16 +638,27 @@ func (x *Message) GetSnapshot() *Snapshot {
 	return nil
 }
 
+func (x *Message) GetContext() uint64 {
+	if x != nil {
+		return x.Context
+	}
+	return 0
+}
+
 // KVRequest is one attempt of a client operation, tagged with the client's
 // session (docs/PLAN.md §5.2): every attempt of one operation carries the
 // same (client_id, seq).
 type KVRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ClientId      uint64                 `protobuf:"varint,1,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
-	Seq           uint64                 `protobuf:"varint,2,opt,name=seq,proto3" json:"seq,omitempty"`
-	Op            Op                     `protobuf:"varint,3,opt,name=op,proto3,enum=raftkv.v1.Op" json:"op,omitempty"`
-	Key           string                 `protobuf:"bytes,4,opt,name=key,proto3" json:"key,omitempty"`
-	Value         []byte                 `protobuf:"bytes,5,opt,name=value,proto3" json:"value,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	ClientId uint64                 `protobuf:"varint,1,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
+	Seq      uint64                 `protobuf:"varint,2,opt,name=seq,proto3" json:"seq,omitempty"`
+	Op       Op                     `protobuf:"varint,3,opt,name=op,proto3,enum=raftkv.v1.Op" json:"op,omitempty"`
+	Key      string                 `protobuf:"bytes,4,opt,name=key,proto3" json:"key,omitempty"`
+	Value    []byte                 `protobuf:"bytes,5,opt,name=value,proto3" json:"value,omitempty"`
+	// read_index asks for a Get to be served by ReadIndex instead of
+	// through the log (docs/PLAN.md §5.3); ignored for other operations. A
+	// server started with -read-mode readindex serves every Get that way.
+	ReadIndex     bool `protobuf:"varint,6,opt,name=read_index,json=readIndex,proto3" json:"read_index,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -712,6 +726,13 @@ func (x *KVRequest) GetValue() []byte {
 		return x.Value
 	}
 	return nil
+}
+
+func (x *KVRequest) GetReadIndex() bool {
+	if x != nil {
+		return x.ReadIndex
+	}
+	return false
 }
 
 // KVResponse answers a KVRequest.
@@ -937,7 +958,7 @@ const file_raftkv_v1_raftkv_proto_rawDesc = "" +
 	"\bSnapshot\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\x04R\x05index\x12\x12\n" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\x12\x12\n" +
-	"\x04data\x18\x03 \x01(\fR\x04data\"\xd0\x04\n" +
+	"\x04data\x18\x03 \x01(\fR\x04data\"\xea\x04\n" +
 	"\aMessage\x12*\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x16.raftkv.v1.MessageTypeR\x04type\x12\x12\n" +
 	"\x04from\x18\x02 \x01(\x04R\x04from\x12\x0e\n" +
@@ -957,13 +978,16 @@ const file_raftkv_v1_raftkv_proto_rawDesc = "" +
 	"\x0econflict_index\x18\x0e \x01(\x04R\rconflictIndex\x12#\n" +
 	"\rconflict_term\x18\x0f \x01(\x04R\fconflictTerm\x12!\n" +
 	"\freject_index\x18\x10 \x01(\x04R\vrejectIndex\x12/\n" +
-	"\bsnapshot\x18\x11 \x01(\v2\x13.raftkv.v1.SnapshotR\bsnapshot\"\x81\x01\n" +
+	"\bsnapshot\x18\x11 \x01(\v2\x13.raftkv.v1.SnapshotR\bsnapshot\x12\x18\n" +
+	"\acontext\x18\x12 \x01(\x04R\acontext\"\xa0\x01\n" +
 	"\tKVRequest\x12\x1b\n" +
 	"\tclient_id\x18\x01 \x01(\x04R\bclientId\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12\x1d\n" +
 	"\x02op\x18\x03 \x01(\x0e2\r.raftkv.v1.OpR\x02op\x12\x10\n" +
 	"\x03key\x18\x04 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x05 \x01(\fR\x05value\"\x86\x01\n" +
+	"\x05value\x18\x05 \x01(\fR\x05value\x12\x1d\n" +
+	"\n" +
+	"read_index\x18\x06 \x01(\bR\treadIndex\"\x86\x01\n" +
 	"\n" +
 	"KVResponse\x12+\n" +
 	"\x06status\x18\x01 \x01(\x0e2\x13.raftkv.v1.KVStatusR\x06status\x12\x1f\n" +

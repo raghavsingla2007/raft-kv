@@ -49,6 +49,9 @@ func TestCLI_PutGetDeleteStatus(t *testing.T) {
 		{[]string{"-servers", srv, "delete", "k"}, "", 0, "deleted\n"},
 		{[]string{"-servers", srv, "delete", "k"}, "", 0, "(not found)\n"},
 		{[]string{"-servers", srv, "get", "k"}, "", 0, "(not found)\n"},
+		{[]string{"-servers", srv, "put", "r", "via readindex"}, "", 0, "OK\n"},
+		{[]string{"-servers", srv, "-read-mode", "readindex", "get", "r"}, "", 0, "via readindex\n"},
+		{[]string{"-servers", srv, "-read-mode", "readindex", "get", "missing"}, "", 0, "(not found)\n"},
 	}
 	for _, s := range steps {
 		code, out, errOut := cli(s.args, s.env)
@@ -93,7 +96,7 @@ func TestCLI_NoLeaderReachable(t *testing.T) {
 
 // TestCLI_Usage: bad invocations exit 2 with a message.
 func TestCLI_Usage(t *testing.T) {
-	for _, args := range [][]string{{}, {"-servers", "1=a:1", "put", "k"}, {"-servers", "1=a:1", "frob"}, {"get", "k"}, {"-servers", "x", "get", "k"}, {"-servers", "1=a:1", "status", "9"}} {
+	for _, args := range [][]string{{}, {"-servers", "1=a:1", "put", "k"}, {"-servers", "1=a:1", "frob"}, {"get", "k"}, {"-servers", "x", "get", "k"}, {"-servers", "1=a:1", "status", "9"}, {"-servers", "1=a:1", "-read-mode", "lease", "get", "k"}} {
 		if code, _, errOut := cli(args, ""); code != 2 || errOut == "" {
 			t.Fatalf("raftkv %v: exit %d, stderr %q; want 2 and a message", args, code, errOut)
 		}

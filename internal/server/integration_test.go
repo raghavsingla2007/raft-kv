@@ -130,11 +130,17 @@ func (rc *realCluster) leader() raft.ID {
 
 func (rc *realCluster) client(opTimeout time.Duration) *client.Client {
 	rc.t.Helper()
+	return rc.clientWith(opTimeout, false)
+}
+
+// clientWith is client with Gets served by ReadIndex if readIndex is set.
+func (rc *realCluster) clientWith(opTimeout time.Duration, readIndex bool) *client.Client {
+	rc.t.Helper()
 	servers := map[clientsm.ServerID]string{}
 	for id, addr := range rc.peers {
 		servers[clientsm.ServerID(id)] = addr
 	}
-	c, err := client.New(client.Config{Servers: servers, OpTimeout: opTimeout})
+	c, err := client.New(client.Config{Servers: servers, OpTimeout: opTimeout, ReadIndex: readIndex})
 	if err != nil {
 		rc.t.Fatal(err)
 	}
@@ -246,9 +252,20 @@ func TestRealCluster_WholeClusterRestartKeepsAcknowledgedWrites(t *testing.T) {
 // monotonic wall-clock times; unknown outcomes follow docs/PLAN.md §7.4
 // (unknown Gets are dropped, unknown writes never return and accept any
 // output). Porcupine must say OK: UNKNOWN fails the test like a
-// violation. This checks the real driver, transport, WAL and client, not
+// violation. It runs twice: Gets through the log, then Gets by ReadIndex
+// (task 6.5). This checks the real driver, transport, WAL and client, not
 // only the simulator.
 func TestRealCluster_Linearizable(t *testing.T) {
+	// Gets through the log, then by ReadIndex (task 6.5).
+	for _, mode := range []struct {
+		name      string
+		readIndex bool
+	}{{"log", false}, {"readindex", true}} {
+		t.Run(mode.name, func(t *testing.T) { realClusterLinearizable(t, mode.readIndex) })
+	}
+}
+
+func realClusterLinearizable(t *testing.T, readIndex bool) {
 	const (
 		clients  = 5
 		keys     = 20
@@ -268,7 +285,7 @@ func TestRealCluster_Linearizable(t *testing.T) {
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for ci := range clients {
-		c := rc.client(time.Second)
+		c := rc.clientWith(time.Second, readIndex)
 		crng := rand.New(rand.NewPCG(seed+uint64(ci)+1, 7))
 		wg.Add(1)
 		go func() {

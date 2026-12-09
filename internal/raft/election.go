@@ -33,6 +33,7 @@ func (n *Node) becomeFollower(term uint64, lead ID) {
 	n.lead = lead
 	n.votes = nil
 	n.prs = nil
+	n.dropReads()
 }
 
 // campaign starts an election (§5.2): increment the term, vote for self,
@@ -84,6 +85,7 @@ func (n *Node) becomeLeader() {
 	n.role = RoleLeader
 	n.lead = n.id
 	n.votes = nil
+	n.dropReads()
 	n.heartbeatElapsed = 0
 	n.electionElapsed = 0
 	n.resetProgress()

@@ -35,6 +35,8 @@ type NodeConfig struct {
 	TickInterval                  time.Duration
 	ElectionTicks, HeartbeatTicks int
 	RequestTimeout                time.Duration
+	// ReadIndex serves every Get by ReadIndex instead of through the log.
+	ReadIndex bool
 	// Logf, if non-nil, receives diagnostics.
 	Logf func(format string, args ...any)
 }
@@ -80,7 +82,7 @@ func StartNode(cfg NodeConfig) (*Node, error) {
 	srv, err := New(Config{
 		ID: cfg.ID, Peers: ids, Storage: wal, Send: tr.Send,
 		TickInterval: cfg.TickInterval, ElectionTicks: cfg.ElectionTicks, HeartbeatTicks: cfg.HeartbeatTicks,
-		RequestTimeout: cfg.RequestTimeout, Logf: cfg.Logf,
+		RequestTimeout: cfg.RequestTimeout, ReadIndex: cfg.ReadIndex, Logf: cfg.Logf,
 	})
 	if err != nil {
 		tr.Close()

@@ -329,6 +329,10 @@ func (s *Sim) serveClient(i int, r *clientReq) {
 		s.replyClient(i, r.client, r.attempt, clientsm.Response{Status: clientsm.StatusOK, Value: v, Found: found})
 		return
 	}
+	if r.req.Op.Kind == clientsm.Get && s.prof.ReadMode == ReadIndex {
+		s.serveReadIndex(i, r)
+		return
+	}
 	cmd := kv.Command{ClientID: r.req.ClientID, Seq: r.req.Seq, Op: kvOp(r.req.Op.Kind), Key: r.req.Op.Key, Value: r.req.Op.Value}
 	idx, term, err := nd.rn.Propose(cmd.Encode())
 	if err != nil {

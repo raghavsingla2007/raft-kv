@@ -52,6 +52,10 @@ type Config struct {
 	Send func([]raft.Message)
 	// RequestTimeout is the server-side deadline of a client request.
 	RequestTimeout time.Duration
+	// ReadIndex makes the KV service serve every Get by ReadIndex instead
+	// of through the log (docs/PLAN.md §5.3); a request can also ask for
+	// it (KVRequest.read_index).
+	ReadIndex bool
 	// Logf, if non-nil, receives diagnostics.
 	Logf func(format string, args ...any)
 }
@@ -79,9 +83,13 @@ type Server struct {
 	sm      *kv.StateMachine
 	applied uint64
 	waiters waiters
+	// reads are the ReadIndex reads in progress; readSeq numbers them.
+	reads   []readWait
+	readSeq uint64
 
 	recvc   chan raft.Message
 	propc   chan proposal
+	readc   chan readRequest
 	statusc chan chan NodeStatus
 	done    chan struct{}
 	err     error // why Run returned; read after done is closed
@@ -126,6 +134,7 @@ func New(cfg Config) (*Server, error) {
 		cfg: cfg, rn: rn, sm: kv.New(),
 		recvc:   make(chan raft.Message, inboxSize),
 		propc:   make(chan proposal, maxBatch),
+		readc:   make(chan readRequest, maxBatch),
 		statusc: make(chan chan NodeStatus),
 		done:    make(chan struct{}),
 	}, nil
@@ -163,6 +172,8 @@ func (s *Server) Run(ctx context.Context) error {
 			s.step(m)
 		case p := <-s.propc:
 			s.propose(p)
+		case r := <-s.readc:
+			s.startRead(r)
 		case reply := <-s.statusc:
 			reply <- NodeStatus{Status: s.rn.Status(), AppliedIndex: s.applied}
 			continue
@@ -185,6 +196,8 @@ func (s *Server) drain() {
 			s.step(m)
 		case p := <-s.propc:
 			s.propose(p)
+		case r := <-s.readc:
+			s.startRead(r)
 		default:
 			return
 		}
@@ -239,6 +252,9 @@ func (s *Server) handleReady() error {
 			}
 			s.applied = e.Index
 		}
+		if len(rd.ReadStates) > 0 || len(s.reads) > 0 {
+			s.serveReads(rd.ReadStates)
+		}
 		s.rn.Advance(rd)
 	}
 	return nil
@@ -247,6 +263,9 @@ func (s *Server) handleReady() error {
 // checkLeadership fails every waiter once the node is no longer the
 // leader of the term they were proposed in (docs/PLAN.md §5.4).
 func (s *Server) checkLeadership() {
+	if len(s.reads) > 0 {
+		s.failReads(false)
+	}
 	if s.waiters.len() == 0 {
 		return
 	}
@@ -262,10 +281,13 @@ func (s *Server) stop(err error) {
 		s.logf("%v", err)
 	}
 	s.waiters.failAll()
+	s.failReads(true)
 	for {
 		select {
 		case p := <-s.propc:
 			p.reply <- Response{Status: StatusRetry}
+		case r := <-s.readc:
+			r.reply <- Response{Status: StatusRetry}
 		default:
 			return
 		}

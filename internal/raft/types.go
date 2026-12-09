@@ -155,6 +155,12 @@ type Message struct {
 
 	// MsgSnap.
 	Snapshot *Snapshot
+
+	// Context links a MsgApp to the ReadIndex requests it confirms: the
+	// leader sets it to the context number of its newest pending read
+	// (0 if none) and the follower echoes it in its MsgAppResp
+	// (ReadIndex, [Thesis] §6.4).
+	Context uint64
 }
 
 // Role is a node's role in its current term.
@@ -200,6 +206,9 @@ type Ready struct {
 	Messages []Message
 	// CommittedEntries are to be applied in index order after persistence.
 	CommittedEntries []Entry
+	// ReadStates are confirmed ReadIndex requests: each read may be served
+	// once the state machine has applied its Index.
+	ReadStates []ReadState
 }
 
 // MustPersist reports whether the Ready has anything to persist. Drivers skip
@@ -210,7 +219,7 @@ func (rd Ready) MustPersist() bool {
 
 // IsEmpty reports whether the Ready asks the driver to do nothing at all.
 func (rd Ready) IsEmpty() bool {
-	return !rd.MustPersist() && len(rd.Messages) == 0 && len(rd.CommittedEntries) == 0
+	return !rd.MustPersist() && len(rd.Messages) == 0 && len(rd.CommittedEntries) == 0 && len(rd.ReadStates) == 0
 }
 
 // Status is a read-only view of a node's state, for drivers, tests and the

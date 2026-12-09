@@ -15,7 +15,9 @@ type knobs struct {
 	// raft holds the core's knobs (raft.Bugs).
 	raft raft.Bugs
 	// localGets answers a Get at a node that believes it leads from its
-	// local state, without going through the log (pitfall P16).
+	// local state, without going through the log (pitfall P16). With
+	// ReadIndex reads it becomes raft.Bugs.ReadIndexSkipQuorum instead
+	// (forReadMode).
 	localGets bool
 	// noDedup builds every node's state machine with the session table
 	// ignored (kv.UnsafeDisableDedup; pitfalls P14, P21).
@@ -40,6 +42,7 @@ var knobTable = []struct {
 	{"StaleLocalRead", func(k *knobs) { k.localGets = true }},
 	{"NoDedup", func(k *knobs) { k.noDedup = true }},
 	{"FsyncOff", func(k *knobs) { k.fsyncOff = true }},
+	{"ReadIndexBeforeNoop", func(k *knobs) { k.raft.ReadIndexBeforeNoop = true }},
 }
 
 // KnobNames lists the injectable bugs of this build, in report order.
@@ -64,6 +67,17 @@ func parseKnob(name string) (knobs, error) {
 		}
 	}
 	return k, fmt.Errorf("sim: unknown knob %q (have %v)", name, KnobNames())
+}
+
+// forReadMode adapts the knobs to the profile's read mode: with ReadIndex,
+// StaleLocalRead (P16) skips the core's heartbeat confirmation instead of
+// bypassing it, so the same bug is injected on the ReadIndex path.
+func (k knobs) forReadMode(m ReadMode) knobs {
+	if m == ReadIndex && k.localGets {
+		k.localGets = false
+		k.raft.ReadIndexSkipQuorum = true
+	}
+	return k
 }
 
 func (k knobs) raftBugs() raft.Bugs  { return k.raft }

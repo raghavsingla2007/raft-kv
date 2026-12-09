@@ -36,6 +36,10 @@ type Config struct {
 	AttemptTimeout, OpTimeout time.Duration
 	// BackoffMin and BackoffMax bound the backoff between attempts.
 	BackoffMin, BackoffMax time.Duration
+	// ReadIndex asks the servers to serve Gets by ReadIndex instead of
+	// through the log (docs/PLAN.md §5.3). A follower answers NotLeader,
+	// and the client follows the hint as for any request.
+	ReadIndex bool
 }
 
 // Result is a completed operation's result.
@@ -288,6 +292,7 @@ func (c *Client) send(s *clientsm.Send) {
 	switch s.Req.Op.Kind {
 	case clientsm.Get:
 		req.Op = pb.Op_OP_GET
+		req.ReadIndex = c.cfg.ReadIndex
 	case clientsm.Put:
 		req.Op = pb.Op_OP_PUT
 	case clientsm.Delete:

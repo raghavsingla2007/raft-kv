@@ -26,7 +26,7 @@ func fullMessage(t raft.MessageType) raft.Message {
 			{Index: 19, Term: 19, Type: raft.EntryNormal, Data: []byte("put k v")},
 		},
 		LeaderCommit: 23, Success: true, MatchIndex: 29,
-		ConflictIndex: 31, ConflictTerm: 37, RejectIndex: 41,
+		ConflictIndex: 31, ConflictTerm: 37, RejectIndex: 41, Context: 53,
 		Snapshot: &raft.Snapshot{Index: 43, Term: 47, Data: []byte("snapshot")},
 	}
 }

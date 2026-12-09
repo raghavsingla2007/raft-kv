@@ -31,6 +31,14 @@ type Node struct {
 	randomizedElectionTimeout int
 	heartbeatElapsed          int
 
+	// ReadIndex ([Thesis] §6.4): pending requests (leader only), the last
+	// context number handed out, whether a heartbeat round for new
+	// requests is due, and confirmed reads not yet handed to the driver.
+	reads      []readRequest
+	readCtx    uint64
+	readBcast  bool
+	readStates []ReadState
+
 	// Ready bookkeeping (§4.2 of the plan).
 	msgs        []Message
 	prevHS      HardState // the hard state last handed to the driver
@@ -209,6 +217,8 @@ func (n *Node) HasReady() bool {
 		n.log.pendingTruncate != 0 ||
 		len(n.log.unstableEntries()) > 0 ||
 		len(n.msgs) > 0 ||
+		n.readBcast ||
+		len(n.readStates) > 0 ||
 		len(n.committedToApply()) > 0
 }
 
@@ -229,8 +239,11 @@ func (n *Node) Ready() Ready {
 	rd.TruncateFrom = n.log.pendingTruncate
 	n.log.pendingTruncate = 0
 	rd.Entries = n.log.takeUnstable()
+	n.flushReadHeartbeats()
 	rd.Messages = n.msgs
 	n.msgs = nil
+	rd.ReadStates = n.readStates
+	n.readStates = nil
 	rd.CommittedEntries = slices.Clone(n.committedToApply())
 	if k := len(rd.CommittedEntries); k > 0 {
 		n.applying = rd.CommittedEntries[k-1].Index

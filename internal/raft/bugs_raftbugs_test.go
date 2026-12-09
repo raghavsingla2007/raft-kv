@@ -3,6 +3,7 @@
 package raft
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -203,4 +204,129 @@ func TestHarnessCatches_TailoredStaleVote_AcceptStaleReplies(t *testing.T) {
 		}
 	}
 	t.Logf("caught: with the knob S1 and S2 both lead term 2 (Election Safety)")
+}
+
+// buggyLeaderOf3 is leaderOf3 with bugs: node 1 leads term 4 of a 3-node
+// cluster, its no-op at index 7 not yet committed.
+func buggyLeaderOf3(t *testing.T, bugs Bugs) *Node {
+	t.Helper()
+	n := buggyNode(t, 1, 3, bugs, RestoredState{HardState: HardState{Term: 4}, Entries: logOf(1, 1, 2, 3, 3, 3)})
+	n.vote = 1
+	n.becomeLeader()
+	takeMessages(n)
+	return n
+}
+
+// TestBugs_ReadIndexBeforeNoop: ReadIndex proceeds before the leader has
+// committed its no-op, with a readIndex (here 0) that may miss what an
+// earlier leader committed (P17).
+func TestBugs_ReadIndexBeforeNoop(t *testing.T) {
+	n := buggyLeaderOf3(t, Bugs{ReadIndexBeforeNoop: true})
+	if err := n.ReadIndex(1); err != nil {
+		t.Fatalf("ReadIndex before the no-op commits: %v, want it accepted with the knob", err)
+	}
+	_, apps := readReady(n)
+	mustStep(t, n, ack(2, 4, apps[0].Context))
+	if rs, _ := readReady(n); !slices.Equal(rs, []ReadState{{1, 0}}) {
+		t.Fatalf("ReadStates %+v, want request 1 at the stale commit index 0", rs)
+	}
+}
+
+// TestBugs_ReadIndexSkipQuorum: a read is confirmed at once, without the
+// heartbeat round, so a deposed leader would serve its stale state (P16 on
+// the ReadIndex path).
+func TestBugs_ReadIndexSkipQuorum(t *testing.T) {
+	n := buggyLeaderOf3(t, Bugs{ReadIndexSkipQuorum: true})
+	mustStep(t, n, Message{Type: MsgAppResp, From: 2, To: 1, Term: 4, Success: true, MatchIndex: 7})
+	takeMessages(n)
+	if err := n.ReadIndex(3); err != nil {
+		t.Fatal(err)
+	}
+	if rs, apps := readReady(n); !slices.Equal(rs, []ReadState{{3, 7}}) || len(apps) != 0 {
+		t.Fatalf("ReadStates %+v, heartbeats %+v; want request 3 confirmed without a round", rs, apps)
+	}
+}
+
+// TestHarnessCatches_TailoredNewLeader_ReadIndexBeforeNoop is a tailored
+// scripted scenario (not the generic chaos profile) for P17: leader 1 of
+// term 2 commits entry 2 with node 2's acknowledgment and answers its
+// client, but crashes before node 2 learns the new commit index. Node 2
+// wins term 3. Before its no-op commits, its commit index is still 1, so
+// a ReadIndex read there would miss the acknowledged entry 2. Correct code
+// refuses (ErrNoCommitInTerm) until the no-op commits and then reads at
+// index 3 >= 2; with ReadIndexBeforeNoop the read is confirmed at index 1.
+func TestHarnessCatches_TailoredNewLeader_ReadIndexBeforeNoop(t *testing.T) {
+	for _, knob := range []bool{false, true} {
+		t.Run(fmt.Sprintf("knob=%v", knob), func(t *testing.T) {
+			nw := newNetworkFrom(t, 3, nil, func(c *Config) { c.Bugs.ReadIndexBeforeNoop = knob })
+			n1 := nw.nodes[1]
+			tickUntilCampaign(t, n1)
+			nw.settle() // node 1 leads term 1 and commits its no-op (index 1) everywhere
+			// Node 3 is cut off; node 1 replicates entry 2 to node 2 and
+			// commits it, but node 2 never hears the new commit index.
+			nw.isolate(3)
+			nw.filter = func(m Message) (Message, bool) {
+				if m.From == 1 && m.To == 2 && m.Type == MsgApp && m.LeaderCommit >= 2 {
+					return m, false
+				}
+				return m, true
+			}
+			if _, _, err := n1.Propose([]byte("acknowledged write")); err != nil {
+				t.Fatal(err)
+			}
+			nw.settle()
+			if n1.commit != 2 || nw.nodes[2].commit != 1 || nw.nodes[2].log.lastIndex() != 2 {
+				t.Fatalf("setup: node 1 commit %d, node 2 commit %d last %d", n1.commit, nw.nodes[2].commit, nw.nodes[2].log.lastIndex())
+			}
+			// Node 1 crashes; node 2 wins with node 3's vote.
+			nw.heal()
+			nw.isolate(1)
+			n2 := nw.nodes[2]
+			nw.filter = func(m Message) (Message, bool) {
+				// Hold back node 3's acknowledgments of appends that carry
+				// no read context: the no-op stays uncommitted while the
+				// read arrives, but the read's heartbeat round (which
+				// acknowledges only index 2) gets through.
+				return m, !(m.From == 3 && m.Type == MsgAppResp && m.Success && m.Context == 0)
+			}
+			tickUntilCampaign(t, n2)
+			nw.settle()
+			if n2.role != RoleLeader || n2.commit != 1 {
+				t.Fatalf("node 2 is %v with commit %d", n2.role, n2.commit)
+			}
+			var got []ReadState
+			nw.onReady = func(id ID, rd Ready) {
+				if id == 2 {
+					got = append(got, rd.ReadStates...)
+				}
+			}
+			err := n2.ReadIndex(7)
+			if !knob {
+				if !errors.Is(err, ErrNoCommitInTerm) {
+					t.Fatalf("correct code: %v, want ErrNoCommitInTerm before the no-op commits", err)
+				}
+				nw.filter = nil
+				for range 2 * DefaultResendTicks { // the no-op is resent and commits
+					n2.Tick()
+					nw.settle()
+				}
+				if err := n2.ReadIndex(7); err != nil {
+					t.Fatal(err)
+				}
+				nw.settle()
+				if len(got) != 1 || got[0].Index < 2 {
+					t.Fatalf("correct code: ReadStates %+v, want readIndex >= 2", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			nw.settle()
+			if len(got) != 1 || got[0].Index >= 2 {
+				t.Fatalf("knob: ReadStates %+v, want a read at index 1 that misses acknowledged entry 2", got)
+			}
+			t.Logf("caught: the read is confirmed at index %d, before acknowledged entry 2", got[0].Index)
+		})
+	}
 }

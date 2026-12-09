@@ -144,3 +144,28 @@ func TestKeepalive_ServerAcceptsTheClientsPings(t *testing.T) {
 		t.Fatal("ServerOptions has no keepalive enforcement policy")
 	}
 }
+
+// TestConnectBackoff_CappedBelowTheElectionTimeout: gRPC's connect
+// backoff starts at ConnectBackoffBase and never exceeds the transport's
+// BackoffMax, which defaults to a fraction of the real server's minimum
+// election timeout (150 ms), instead of gRPC's default 1 s base and 120 s
+// maximum (TestRegression_RestartedFollowerIsReachableAtOnce in
+// internal/server shows the effect).
+func TestConnectBackoff_CappedBelowTheElectionTimeout(t *testing.T) {
+	if DefaultBackoffMax > 150*time.Millisecond/3 {
+		t.Fatalf("DefaultBackoffMax %v is not below a third of the 150 ms minimum election timeout", DefaultBackoffMax)
+	}
+	for _, maxDelay := range []time.Duration{DefaultBackoffMax, 5 * time.Millisecond} {
+		p := connectParams(maxDelay)
+		if p.Backoff.MaxDelay != maxDelay || p.Backoff.BaseDelay > maxDelay || p.Backoff.BaseDelay <= 0 {
+			t.Fatalf("connectParams(%v) = %+v", maxDelay, p.Backoff)
+		}
+		if p.Backoff.Jitter <= 0 || p.Backoff.Multiplier <= 1 || p.MinConnectTimeout <= 0 {
+			t.Fatalf("connectParams(%v) = %+v", maxDelay, p)
+		}
+	}
+	tr := newTransport(t, Config{ID: 1, Peers: map[raft.ID]string{2: "127.0.0.1:1"}})
+	if tr.cfg.BackoffMax != DefaultBackoffMax {
+		t.Fatalf("default BackoffMax %v, want %v", tr.cfg.BackoffMax, DefaultBackoffMax)
+	}
+}

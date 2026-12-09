@@ -41,6 +41,21 @@ type NodeConfig struct {
 	Logf func(format string, args ...any)
 }
 
+// reconnectBackoffMax caps the transport's reconnect backoff at a third of
+// the minimum election timeout (and at transport.DefaultBackoffMax): a
+// restarted peer must hear from its leader before its own election timer
+// expires, or it campaigns and deposes the leader (docs/PLAN.md §5.6).
+func reconnectBackoffMax(cfg NodeConfig) time.Duration {
+	tick, ticks := cfg.TickInterval, cfg.ElectionTicks
+	if tick <= 0 {
+		tick = DefaultTickInterval
+	}
+	if ticks <= 0 {
+		ticks = DefaultElectionTicks
+	}
+	return min(transport.DefaultBackoffMax, time.Duration(ticks)*tick/3)
+}
+
 // Node is a running node.
 type Node struct {
 	cfg    NodeConfig
@@ -74,7 +89,7 @@ func StartNode(cfg NodeConfig) (*Node, error) {
 		}
 	}
 	slices.Sort(ids)
-	tr, err := transport.New(transport.Config{ID: cfg.ID, Peers: others, Logf: cfg.Logf})
+	tr, err := transport.New(transport.Config{ID: cfg.ID, Peers: others, Logf: cfg.Logf, BackoffMax: reconnectBackoffMax(cfg)})
 	if err != nil {
 		wal.Close()
 		return nil, err

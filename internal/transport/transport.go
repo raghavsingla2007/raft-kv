@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/protobuf/proto"
@@ -23,7 +24,23 @@ import (
 const (
 	DefaultQueueSize  = 1024
 	DefaultBackoffMin = 10 * time.Millisecond
-	DefaultBackoffMax = time.Second
+	// DefaultBackoffMax caps both reconnect backoffs (the transport's own
+	// after a failed stream, and gRPC's connect backoff) well below the
+	// minimum election timeout (150 ms on the real server), so a peer that
+	// restarts hears from its leader before it times out and campaigns
+	// (term inflation, docs/PLAN.md §5.6).
+	DefaultBackoffMax = 50 * time.Millisecond
+	// ConnectBackoffBase, ConnectBackoffMultiplier and
+	// ConnectBackoffJitter shape gRPC's connect backoff; its maximum is
+	// Config.BackoffMax. gRPC's defaults (1 s base, factor 1.6, up to
+	// 120 s) left a restarted peer unreachable for seconds.
+	ConnectBackoffBase       = 10 * time.Millisecond
+	ConnectBackoffMultiplier = 1.6
+	ConnectBackoffJitter     = 0.2
+	// ConnectTimeout is the shortest time a connection attempt gets
+	// before it counts as failed (gRPC's MinConnectTimeout, 20 s by
+	// default).
+	ConnectTimeout = time.Second
 	// DefaultMaxBatchBytes bounds the encoded size of one MessageBatch (a
 	// single larger message still goes alone).
 	DefaultMaxBatchBytes = 4 << 20
@@ -47,7 +64,9 @@ type Config struct {
 	// QueueSize bounds each peer's send queue; a message that finds it
 	// full is dropped (Raft tolerates message loss).
 	QueueSize int
-	// BackoffMin and BackoffMax bound the reconnect backoff.
+	// BackoffMin and BackoffMax bound the reconnect backoff after a failed
+	// stream; BackoffMax also caps gRPC's connect backoff. Keep BackoffMax
+	// a fraction of the minimum election timeout.
 	BackoffMin, BackoffMax time.Duration
 	// MaxBatchBytes bounds one batch on the wire.
 	MaxBatchBytes int
@@ -162,12 +181,27 @@ func (t *Transport) Close() {
 	t.wg.Wait()
 }
 
+// connectParams is gRPC's connect backoff for a transport whose backoff
+// is capped at maxDelay.
+func connectParams(maxDelay time.Duration) grpc.ConnectParams {
+	return grpc.ConnectParams{
+		Backoff: backoff.Config{
+			BaseDelay:  min(ConnectBackoffBase, maxDelay),
+			Multiplier: ConnectBackoffMultiplier,
+			Jitter:     ConnectBackoffJitter,
+			MaxDelay:   maxDelay,
+		},
+		MinConnectTimeout: ConnectTimeout,
+	}
+}
+
 // runPeer is peer p's sender goroutine.
 func (t *Transport) runPeer(p *peer) {
 	conn, err := grpc.NewClient(p.addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(MaxMessageBytes)),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: ClientKeepaliveTime, Timeout: ClientKeepaliveTimeout}),
+		grpc.WithConnectParams(connectParams(t.cfg.BackoffMax)),
 	)
 	if err != nil {
 		// Only a malformed target fails here; nothing can be sent.

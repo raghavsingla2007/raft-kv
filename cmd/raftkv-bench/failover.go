@@ -94,7 +94,13 @@ type trialSample struct {
 	// RecoverMs is how long the restarted node and the cluster took to be
 	// healthy again (not part of the failover).
 	RecoverMs float64 `json:"recover_ms"`
-	Error     string  `json:"error,omitempty"`
+	// RestartTerms is the term inflation after the restart: the highest
+	// term any node reports at the end of the trial (0.5 s after the
+	// cluster is healthy again) minus the highest term just before the
+	// killed node was restarted. 0 means the restarted node rejoined
+	// without an election; -1 if not observed.
+	RestartTerms int    `json:"restart_terms"`
+	Error        string `json:"error,omitempty"`
 }
 
 // failoverResult is the results file of `make failover` (docs/PLAN.md §8).
@@ -117,13 +123,17 @@ type failoverResult struct {
 	ElectionMs        bench.Distribution `json:"election_ms"`
 	FailoverMs        bench.Distribution `json:"failover_ms"`
 	ElectionsPerTrial []int              `json:"elections_per_trial"`
-	Samples           []trialSample      `json:"samples"`
-	Failed            []trialSample      `json:"failed"`
-	Env               bench.Environment  `json:"environment"`
-	Noisy             bool               `json:"noisy"`
-	NoisyReasons      []string           `json:"noisy_reasons"`
-	Caveats           []string           `json:"caveats"`
-	WallS             float64            `json:"wall_s"`
+	// RestartTermsPerTrial is RestartTerms of every trial that observed
+	// it: the terms gained after restarting the killed node (term
+	// inflation; docs/PLAN.md §5.6, task 7.0b).
+	RestartTermsPerTrial []int             `json:"restart_terms_per_trial"`
+	Samples              []trialSample     `json:"samples"`
+	Failed               []trialSample     `json:"failed"`
+	Env                  bench.Environment `json:"environment"`
+	Noisy                bool              `json:"noisy"`
+	NoisyReasons         []string          `json:"noisy_reasons"`
+	Caveats              []string          `json:"caveats"`
+	WallS                float64           `json:"wall_s"`
 }
 
 func cmdFailover(args []string, stdout, stderr io.Writer) int {
@@ -156,6 +166,7 @@ func cmdFailover(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  %s: median %.1f, p90 %.1f, max %.1f (min %.1f)\n", d.name, d.d.Median, d.d.P90, d.d.Max, d.d.Min)
 	}
 	fmt.Fprintf(stdout, "  elections per trial: %v\n", res.ElectionsPerTrial)
+	fmt.Fprintf(stdout, "  terms gained after restarting the killed node, per trial: %v\n", res.RestartTermsPerTrial)
 	if res.Noisy {
 		fmt.Fprintf(stdout, "  NOISY: %s\n", strings.Join(res.NoisyReasons, "; "))
 	}
@@ -199,11 +210,12 @@ func runFailover(ctx context.Context, o failoverOptions, log io.Writer) (*failov
 		Writer: map[string]float64{"interval": ms(o.writeInterval), "attempt_timeout": ms(o.attemptTO), "backoff_max": ms(o.backoff)},
 		PollMs: ms(o.poll),
 		Definition: map[string]string{
-			"t0":          "immediately before SIGKILL is sent to the leader (found via the Status RPC)",
-			"election_ms": "t1 - t0, t1 = first Status response from a survivor (polled every poll_interval_ms) reporting itself leader with a higher term",
-			"failover_ms": "t2 - t0, t2 = response time of the first write acknowledged after t0 by a node other than the killed leader (client-visible unavailability)",
-			"elections":   "term of the first new leader minus the killed leader's term; more than 1 means a split vote",
-			"resolution":  "about poll_interval_ms for election_ms and write interval + backoff for failover_ms",
+			"t0":            "immediately before SIGKILL is sent to the leader (found via the Status RPC)",
+			"election_ms":   "t1 - t0, t1 = first Status response from a survivor (polled every poll_interval_ms) reporting itself leader with a higher term",
+			"failover_ms":   "t2 - t0, t2 = response time of the first write acknowledged after t0 by a node other than the killed leader (client-visible unavailability)",
+			"elections":     "term of the first new leader minus the killed leader's term; more than 1 means a split vote",
+			"restart_terms": "term inflation after the restart: highest term any node reports 0.5 s after the cluster is healthy again (after the killed node restarted), minus the highest term just before the restart",
+			"resolution":    "about poll_interval_ms for election_ms and write interval + backoff for failover_ms",
 		},
 		Caveats: append(bench.Caveats(host, o.cfg.Fsync), "failover depends mostly on the election timeout, recorded in config"),
 	}
@@ -289,9 +301,15 @@ func runFailover(ctx context.Context, o failoverOptions, log io.Writer) (*failov
 		res.OK++
 		el, fo = append(el, s.ElectionMs), append(fo, s.FailoverMs)
 		res.ElectionsPerTrial = append(res.ElectionsPerTrial, s.Elections)
+		if s.RestartTerms >= 0 {
+			res.RestartTermsPerTrial = append(res.RestartTermsPerTrial, s.RestartTerms)
+		}
 	}
 	if res.Failed == nil {
 		res.Failed = []trialSample{}
+	}
+	if res.RestartTermsPerTrial == nil {
+		res.RestartTermsPerTrial = []int{}
 	}
 	res.ElectionMs, res.FailoverMs = bench.Distribute(el), bench.Distribute(fo)
 	res.Env.End = bench.ReadNoise()
@@ -312,7 +330,7 @@ func errSuffix(e string) string {
 // failoverTrial kills the leader, measures, restarts the killed node and
 // waits until the cluster is healthy again.
 func failoverTrial(ctx context.Context, o failoverOptions, cl *bench.Cluster, status *client.Client, servers map[clientsm.ServerID]string, w *writer, trial int) trialSample {
-	s := trialSample{Trial: trial, ElectionMs: -1, FailoverMs: -1, RecoverMs: -1}
+	s := trialSample{Trial: trial, ElectionMs: -1, FailoverMs: -1, RecoverMs: -1, RestartTerms: -1}
 	lead, term, err := findLeader(ctx, status, servers)
 	if err != nil {
 		s.Error = err.Error()
@@ -384,6 +402,7 @@ func failoverTrial(ctx context.Context, o failoverOptions, cl *bench.Cluster, st
 	case s.FailoverMs < 0:
 		s.Error = fmt.Sprintf("no write acknowledged within %v", o.timeout)
 	}
+	termAtRestart, termOK := maxTerm(ctx, status, servers)
 	rs := time.Now()
 	if err := cl.Start(int(lead)); err != nil {
 		s.Error = "restart: " + err.Error()
@@ -397,7 +416,24 @@ func failoverTrial(ctx context.Context, o failoverOptions, cl *bench.Cluster, st
 	// Let the restarted node's timers and the leader's heartbeats settle
 	// before the next kill.
 	time.Sleep(500 * time.Millisecond)
+	if after, ok := maxTerm(ctx, status, servers); ok && termOK {
+		s.RestartTerms = int(after - termAtRestart)
+	}
 	return s
+}
+
+// maxTerm returns the highest term any server reports; ok is false if
+// none answers.
+func maxTerm(ctx context.Context, status *client.Client, servers map[clientsm.ServerID]string) (term uint64, ok bool) {
+	for id := range servers {
+		rctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		r, err := status.Status(rctx, id)
+		cancel()
+		if err == nil {
+			term, ok = max(term, r.GetTerm()), true
+		}
+	}
+	return term, ok
 }
 
 // findLeader returns the node that reports itself leader with the highest

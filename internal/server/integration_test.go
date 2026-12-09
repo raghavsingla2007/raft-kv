@@ -30,11 +30,21 @@ type realCluster struct {
 	dirs  map[raft.ID]string
 	mu    sync.Mutex
 	nodes map[raft.ID]*Node // nil while down
+	// base is the configuration every node starts with (ID, Peers,
+	// Listener, DataDir and Fsync are filled in per node).
+	base NodeConfig
 }
 
 func newRealCluster(t *testing.T) *realCluster {
 	t.Helper()
-	rc := &realCluster{t: t, peers: map[raft.ID]string{}, dirs: map[raft.ID]string{}, nodes: map[raft.ID]*Node{}}
+	return newRealClusterWith(t, NodeConfig{})
+}
+
+// newRealClusterWith starts a 3-node cluster whose nodes use base's
+// timing and options.
+func newRealClusterWith(t *testing.T, base NodeConfig) *realCluster {
+	t.Helper()
+	rc := &realCluster{t: t, peers: map[raft.ID]string{}, dirs: map[raft.ID]string{}, nodes: map[raft.ID]*Node{}, base: base}
 	lis := map[raft.ID]net.Listener{}
 	for i := 1; i <= 3; i++ {
 		id := raft.ID(i)
@@ -60,7 +70,9 @@ func newRealCluster(t *testing.T) *realCluster {
 
 func (rc *realCluster) startWith(id raft.ID, lis net.Listener) {
 	rc.t.Helper()
-	n, err := StartNode(NodeConfig{ID: id, Peers: rc.peers, Listener: lis, DataDir: rc.dirs[id], Fsync: true})
+	cfg := rc.base
+	cfg.ID, cfg.Peers, cfg.Listener, cfg.DataDir, cfg.Fsync = id, rc.peers, lis, rc.dirs[id], true
+	n, err := StartNode(cfg)
 	if err != nil {
 		rc.t.Fatalf("start node %d: %v", id, err)
 	}

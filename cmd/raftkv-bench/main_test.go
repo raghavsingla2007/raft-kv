@@ -290,9 +290,12 @@ func TestFailover_ShortRun(t *testing.T) {
 	}
 	for _, s := range r.Samples {
 		// The election timeout is at least 150 ms (15 ticks of 10 ms).
-		if s.ElectionMs < 100 || s.FailoverMs < 100 || s.TermAfter <= s.TermBefore || s.Elections < 1 || s.RecoverMs < 0 {
+		if s.ElectionMs < 100 || s.FailoverMs < 100 || s.TermAfter <= s.TermBefore || s.Elections < 1 || s.RecoverMs < 0 || s.RestartTerms < 0 {
 			t.Fatalf("trial %+v", s)
 		}
+	}
+	if len(r.RestartTermsPerTrial) != 2 {
+		t.Fatalf("restart terms per trial %v, want one per trial", r.RestartTermsPerTrial)
 	}
 	if r.ElectionMs.N != 2 || r.FailoverMs.Max < r.FailoverMs.Median || len(r.Env.ServerRSSMB) != 3 {
 		t.Fatalf("distributions %+v %+v, rss %v", r.ElectionMs, r.FailoverMs, r.Env.ServerRSSMB)

@@ -12,8 +12,9 @@
 # FSYNC=off), preloads the keyspace, runs REPS repetitions of WARMUP +
 # DURATION, writes bench/results/<date>-<workload>-c<C>-fsync<on|off>.json
 # and stops the cluster. With no WORKLOAD and CLIENTS given, the matrix is
-# every workload at C in {1, 8, 32, 64} with fsync on, plus the write
-# workload at C=32 with fsync OFF as the labelled UNSAFE comparison.
+# every workload (write, read-log, read-index, mixed) at C in {1, 8, 32,
+# 64} with fsync on, plus the write workload at C=32 with fsync OFF as the
+# labelled UNSAFE comparison.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -23,7 +24,7 @@ REPS="${REPS:-3}"
 NODES="${NODES:-5}"
 OUT_DIR="${OUT_DIR:-bench/results}"
 FSYNC="${FSYNC:-on}"
-ALL_WORKLOADS="write read-log mixed"
+ALL_WORKLOADS="write read-log read-index mixed"
 ALL_CLIENTS="1 8 32 64"
 
 case "$FSYNC" in
